@@ -6,6 +6,7 @@
   "main": "dist/bundle.js",
   "scripts": {
     "build": "node esbuild.js",
+    "build:mc": "node esbuild.mc.js && node tools/bundle/pack-all.js",
     "dev": "node esbuild.js --watch",
     "start": "node debug_server.js",
     "lint": "eslint src",

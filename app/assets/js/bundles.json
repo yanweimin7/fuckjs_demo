@@ -19,7 +19,7 @@
     {
       "name": "bundle",
       "version": "1.0.0",
-      "sha256": "bbf82b9b3384c39f17dbd7eeb529d73a6dfd79d6a13bc5f5b944ffdbd9ecd108",
+      "sha256": "8e3c40d9b0a699c94bcf0a498de84c4522c25f3047d5b01ef2d4d7a0fd7aa83e",
       "label": "示例",
       "initialRoute": "/"
     },
@@ -42,6 +42,13 @@
       "version": "1.0.0",
       "sha256": "3c4adb299169966f8385f6114bfec27a7a1e1adb79e7dcb8286c7a2135bf2fcc",
       "label": "象棋",
+      "initialRoute": "/"
+    },
+    {
+      "name": "mc",
+      "version": "1.0.0",
+      "sha256": "efbb76406d15d818703ab86dc4d22f861af6027bec83eeb2319e3d49b7aa6934",
+      "label": "方块平原",
       "initialRoute": "/"
     }
   ]

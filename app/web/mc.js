@@ -498,16 +498,24 @@ var process=process||{env:{NODE_ENV:"production"}};if(typeof console==="undefine
       }
       if (!global_1.default.crypto?.getRandomValues) {
         global_1.default.crypto.getRandomValues = function(array) {
-          const bytes = new Uint8Array(array.byteLength);
-          for (let i = 0; i < bytes.length; i++) {
-            bytes[i] = Math.floor(Math.random() * 256);
+          if (!ArrayBuffer.isView(array) || array instanceof DataView || array instanceof Float32Array || array instanceof Float64Array) {
+            throw new TypeError("crypto.getRandomValues requires an integer TypedArray");
           }
-          if (array instanceof Uint8Array) {
-            array.set(bytes);
-            return array;
+          if (array.byteLength > 65536) {
+            throw new RangeError("crypto.getRandomValues cannot fill more than 65536 bytes");
+          }
+          const nativeBytes = dartCallNative("Crypto.randomBytes", { length: array.byteLength });
+          if (!Array.isArray(nativeBytes) || nativeBytes.length !== array.byteLength) {
+            throw new Error("Crypto.randomBytes returned an invalid byte array");
           }
           const view = new Uint8Array(array.buffer, array.byteOffset, array.byteLength);
-          view.set(bytes);
+          for (let i = 0; i < nativeBytes.length; i++) {
+            const value = nativeBytes[i];
+            if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 255) {
+              throw new Error(`Crypto.randomBytes returned an invalid byte at index ${i}`);
+            }
+            view[i] = value;
+          }
           return array;
         };
       }
@@ -9539,6 +9547,8 @@ ${stack}`;
       exports.setTimeout = setTimeout2;
       exports.clearTimeout = clearTimeout2;
       exports.setInterval = setInterval2;
+      exports.setImmediate = setImmediate2;
+      exports.clearImmediate = clearImmediate;
       exports.clearInterval = clearInterval2;
       exports.handleTimer = handleTimer;
       var TimerService_1 = require_TimerService();
@@ -9549,16 +9559,18 @@ ${stack}`;
         const id = nextTimerId++;
         const delay = ms || 0;
         if (delay === 0) {
+          timerMap.set(id, { fn, type: "timeout", native: false });
           Promise.resolve().then(() => {
+            const entry = timerMap.get(id);
+            if (!entry)
+              return;
+            timerMap.delete(id);
             try {
-              fn();
+              entry.fn();
             } catch (e) {
               ErrorHandler_1.ErrorHandler.notify(e, "timer", { id });
-            } finally {
-              timerMap.delete(id);
             }
           });
-          timerMap.set(id, { fn, type: "timeout", native: false });
           return id;
         }
         timerMap.set(id, { fn, type: "timeout", native: true });
@@ -9597,6 +9609,12 @@ ${stack}`;
           console.warn(`[Timer] setInterval(${id}) native createTimer failed:`, e);
         }
         return id;
+      }
+      function setImmediate2(fn) {
+        return setTimeout2(fn, 0);
+      }
+      function clearImmediate(id) {
+        clearTimeout2(id);
       }
       function clearInterval2(id) {
         if (id == null || id === void 0)
@@ -9873,21 +9891,21 @@ ${stack}`;
       exports.atob = atob2;
       var chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
       function btoa2(input) {
-        const str = encodeURIComponent(input).replace(/%([0-9A-F]{2})/g, (_match, p1) => {
-          return String.fromCharCode(parseInt(p1, 16));
-        });
+        const str = String(input);
+        for (let i = 0; i < str.length; i++) {
+          if (str.charCodeAt(i) > 255) {
+            throw new Error("'btoa' failed: The string to be encoded contains characters outside of the Latin1 range.");
+          }
+        }
         let output = "";
         for (let block = 0, charCode, i = 0, map = chars; str.charAt(i | 0) || (map = "=", i % 1); output += map.charAt(63 & block >> 8 - i % 1 * 8)) {
           charCode = str.charCodeAt(i += 3 / 4);
-          if (charCode > 255) {
-            throw new Error("'btoa' failed: The string to be encoded contains characters outside of the Latin1 range.");
-          }
           block = block << 8 | charCode;
         }
         return output;
       }
       function atob2(input) {
-        const str = String(input).replace(/[=]+$/, "");
+        const str = String(input).replace(/[\t\n\f\r ]/g, "").replace(/[=]+$/, "");
         if (str.length % 4 === 1) {
           throw new Error("'atob' failed: The string to be decoded is not correctly encoded.");
         }
@@ -9895,13 +9913,7 @@ ${stack}`;
         for (let bc = 0, bs = 0, buffer, i = 0; buffer = str.charAt(i++); ~buffer && (bs = bc % 4 ? bs * 64 + buffer : buffer, bc++ % 4) ? binary += String.fromCharCode(255 & bs >> (-2 * bc & 6)) : 0) {
           buffer = chars.indexOf(buffer);
         }
-        try {
-          return decodeURIComponent(Array.prototype.map.call(binary, (c) => {
-            return "%" + ("00" + c.charCodeAt(0).toString(16)).slice(-2);
-          }).join(""));
-        } catch (e) {
-          return binary;
-        }
+        return binary;
       }
     }
   });
@@ -10363,6 +10375,15 @@ ${stack}`;
         static getItem(key) {
           return dartCallNativeAsync("LocalStorage.getItem", [key]);
         }
+        /**
+         * 一次取回 fuickjs 命名空间下的全部键值（值统一按字符串返回）。
+         *
+         * Native 侧只枚举本命名空间，宿主 App 自己写进 `SharedPreferences` 的数据
+         * 不会出现在结果里。主要供 `ex/storage.ts` 水合同步 `localStorage` 使用。
+         */
+        static getAll() {
+          return dartCallNativeAsync("LocalStorage.getAll", []);
+        }
         static setItem(key, value) {
           return new Promise((resolve, reject) => {
             if (pendingWrites === null) {
@@ -10383,28 +10404,102 @@ ${stack}`;
     }
   });
 
+  // ../../fuickjs_framework/fuickjs/dist/utils/env.js
+  var require_env = __commonJS({
+    "../../fuickjs_framework/fuickjs/dist/utils/env.js"(exports) {
+      "use strict";
+      Object.defineProperty(exports, "__esModule", { value: true });
+      exports.getHost = getHost;
+      exports.isBrowserHost = isBrowserHost;
+      exports.hasNativeWebApis = hasNativeWebApis;
+      exports.hasNativeStorage = hasNativeStorage;
+      var HOST_FLAG = "__FUICK_HOST__";
+      function getHost() {
+        const explicit = globalThis[HOST_FLAG];
+        if (explicit === "browser" || explicit === "browser-worker" || explicit === "engine") {
+          return explicit;
+        }
+        if (typeof globalThis.document !== "undefined")
+          return "browser";
+        return "engine";
+      }
+      function isBrowserHost() {
+        return getHost() === "browser";
+      }
+      function hasNativeWebApis() {
+        return getHost() !== "engine";
+      }
+      function hasNativeStorage() {
+        return getHost() === "browser";
+      }
+    }
+  });
+
   // ../../fuickjs_framework/fuickjs/dist/ex/storage.js
   var require_storage = __commonJS({
     "../../fuickjs_framework/fuickjs/dist/ex/storage.js"(exports) {
       "use strict";
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.sessionStorage = exports.localStorage = exports.Storage = void 0;
+      exports.hydrateStorage = hydrateStorage;
       var LocalStorageService_1 = require_LocalStorageService();
+      var env_1 = require_env();
       var Storage = class {
         constructor(type) {
           this.data = /* @__PURE__ */ new Map();
+          this.dirty = /* @__PURE__ */ new Set();
+          this.cleared = false;
+          this.hydrating = null;
+          this.hydrated = false;
           this.type = type;
-          if (type === "local") {
-          }
+        }
+        /** 是否已完成一次水合。`sessionStorage` 恒为 true（本就没有持久化数据）。 */
+        get isHydrated() {
+          return this.type === "session" ? true : this.hydrated;
+        }
+        /**
+         * 从 Native 拉取本命名空间下的持久化数据填入内存表。
+         *
+         * `localStorage` 是同步 API，而跨 isolate / 跨线程读取只能异步，因此不在
+         * 启动时预注入，改由业务在入口处显式 `await` 一次；未水合前同步读到的只有
+         * 本会话写入的值。幂等且并发安全，重复调用返回同一个 Promise。
+         *
+         * 已被本会话 `setItem`/`removeItem`/`clear` 改过的 key 不会被 Native 旧值
+         * 覆盖 —— 内存里的才是更新的那份。
+         */
+        hydrate() {
+          if (this.type === "session")
+            return Promise.resolve();
+          const inflight = this.hydrating;
+          if (inflight)
+            return inflight;
+          const task = LocalStorageService_1.LocalStorageService.getAll().then((entries) => {
+            if (entries && typeof entries === "object") {
+              for (const [key, value] of Object.entries(entries)) {
+                const sKey = String(key);
+                if (this.cleared || this.dirty.has(sKey))
+                  continue;
+                this.data.set(sKey, String(value));
+              }
+            }
+            this.hydrated = true;
+          }).catch((err) => {
+            this.hydrating = null;
+            throw err;
+          });
+          this.hydrating = task;
+          return task;
         }
         getItem(key) {
-          return this.data.get(String(key)) || null;
+          const sKey = String(key);
+          return this.data.has(sKey) ? this.data.get(sKey) : null;
         }
         setItem(key, value) {
           const sKey = String(key);
           const sValue = String(value);
           this.data.set(sKey, sValue);
           if (this.type === "local") {
+            this.dirty.add(sKey);
             LocalStorageService_1.LocalStorageService.setItem(sKey, sValue);
           }
         }
@@ -10412,12 +10507,14 @@ ${stack}`;
           const sKey = String(key);
           this.data.delete(sKey);
           if (this.type === "local") {
+            this.dirty.add(sKey);
             LocalStorageService_1.LocalStorageService.removeItem(sKey);
           }
         }
         clear() {
           this.data.clear();
           if (this.type === "local") {
+            this.cleared = true;
             LocalStorageService_1.LocalStorageService.clear();
           }
         }
@@ -10426,12 +10523,17 @@ ${stack}`;
         }
         key(index) {
           const keys = Array.from(this.data.keys());
-          return keys[index] || null;
+          return index >= 0 && index < keys.length ? keys[index] : null;
         }
       };
       exports.Storage = Storage;
       exports.localStorage = new Storage("local");
       exports.sessionStorage = new Storage("session");
+      function hydrateStorage() {
+        if ((0, env_1.hasNativeStorage)())
+          return Promise.resolve();
+        return exports.localStorage.hydrate();
+      }
     }
   });
 
@@ -10499,6 +10601,7 @@ ${stack}`;
           this._bufferedAmount = 0;
           this._extensions = "";
           this._protocol = "";
+          this._closeDispatched = false;
           this.onopen = null;
           this.onmessage = null;
           this.onerror = null;
@@ -10571,6 +10674,18 @@ ${stack}`;
               protocols: Array.isArray(this._protocols) ? this._protocols : [this._protocols]
             });
             (0, log_1.logDebug)(`[WebSocket] connect result for socketId=${this._socketId}: success=${result.success}, error=${result.error}`);
+            if (this._readyState === 2 || this._readyState === 3) {
+              if (result.success) {
+                (0, log_1.logDebug)(`[WebSocket] closed while connecting, re-sending close socketId=${this._socketId}`);
+                void dartCallNativeAsync("WebSocket.close", {
+                  socketId: this._socketId,
+                  code: 1e3,
+                  reason: ""
+                });
+              }
+              this._handleClose(1e3, "", true);
+              return;
+            }
             if (result.success) {
               this._readyState = 1;
               this._protocol = result.protocol ?? "";
@@ -10581,43 +10696,32 @@ ${stack}`;
                 this.onopen(openEvent);
               }
             } else {
-              this._readyState = 3;
               console.warn(`[WebSocket] Connection failed for socketId=${this._socketId}: ${result.error}`);
-              const errorEvent = new events_1.Event("error");
-              this.dispatchEvent(errorEvent);
-              if (this.onerror) {
-                this.onerror(errorEvent);
-              }
-              const closeEvent = new CloseEvent("close", {
-                code: 1006,
-                reason: result.error ?? "Connection failed",
-                wasClean: false
-              });
-              this.dispatchEvent(closeEvent);
-              if (this.onclose) {
-                this.onclose(closeEvent);
-              }
-              this._cleanupGlobalRef();
+              this._failConnection(result.error ?? "Connection failed");
             }
           } catch (error) {
-            this._readyState = 3;
             console.error(`[WebSocket] Exception in _initConnection for socketId=${this._socketId}:`, error);
+            this._failConnection(error instanceof Error ? error.message : "Connection failed");
+          }
+        }
+        /**
+         * 连接失败（握手失败或桥本身异常）的统一收尾。
+         *
+         * 走 [_handleClose] 而不是自己派发 close：业务可能在连接期间就调了 close()，
+         * 那时收尾已被接管，这里再派发一遍调用方就会收到两次 close。
+         */
+        _failConnection(reason) {
+          if (this._closeDispatched)
+            return;
+          if (this._readyState !== 2) {
+            this._readyState = 3;
             const errorEvent = new events_1.Event("error");
             this.dispatchEvent(errorEvent);
             if (this.onerror) {
               this.onerror(errorEvent);
             }
-            const closeEvent = new CloseEvent("close", {
-              code: 1006,
-              reason: error instanceof Error ? error.message : "Connection failed",
-              wasClean: false
-            });
-            this.dispatchEvent(closeEvent);
-            if (this.onclose) {
-              this.onclose(closeEvent);
-            }
-            this._cleanupGlobalRef();
           }
+          this._handleClose(1006, reason, false);
         }
         // Called by native when a message is received
         _handleMessage(data) {
@@ -10632,6 +10736,11 @@ ${stack}`;
         }
         // Called by native when the connection is closed
         _handleClose(code, reason, wasClean) {
+          if (this._closeDispatched) {
+            (0, log_1.logDebug)(`[WebSocket] _handleClose() ignored, already closed socketId=${this._socketId}`);
+            return;
+          }
+          this._closeDispatched = true;
           (0, log_1.logDebug)(`[WebSocket] _handleClose() socketId=${this._socketId}, code=${code}, reason=${reason}, wasClean=${wasClean}`);
           this._readyState = 3;
           const closeEvent = new CloseEvent("close", { code, reason, wasClean });
@@ -10684,10 +10793,19 @@ ${stack}`;
           }
           (0, log_1.logDebug)(`[WebSocket] close() socketId=${this._socketId}, code=${code ?? 1e3}`);
           this._readyState = 2;
-          void dartCallNativeAsync("WebSocket.close", {
-            socketId: this._socketId,
-            code: code ?? 1e3,
-            reason: reason ?? ""
+          try {
+            void Promise.resolve(dartCallNativeAsync("WebSocket.close", {
+              socketId: this._socketId,
+              code: code ?? 1e3,
+              reason: reason ?? ""
+            })).catch((e) => {
+              console.warn(`[WebSocket] native close failed for socketId=${this._socketId}:`, e);
+            });
+          } catch (e) {
+            console.warn(`[WebSocket] native close threw for socketId=${this._socketId}:`, e);
+          }
+          void Promise.resolve().then(() => {
+            this._handleClose(code ?? 1e3, reason ?? "", true);
           });
         }
         addEventListener(type, listener) {
@@ -11245,37 +11363,6 @@ ${stack}`;
     }
   });
 
-  // ../../fuickjs_framework/fuickjs/dist/utils/env.js
-  var require_env = __commonJS({
-    "../../fuickjs_framework/fuickjs/dist/utils/env.js"(exports) {
-      "use strict";
-      Object.defineProperty(exports, "__esModule", { value: true });
-      exports.getHost = getHost;
-      exports.isBrowserHost = isBrowserHost;
-      exports.hasNativeWebApis = hasNativeWebApis;
-      exports.hasNativeStorage = hasNativeStorage;
-      var HOST_FLAG = "__FUICK_HOST__";
-      function getHost() {
-        const explicit = globalThis[HOST_FLAG];
-        if (explicit === "browser" || explicit === "browser-worker" || explicit === "engine") {
-          return explicit;
-        }
-        if (typeof globalThis.document !== "undefined")
-          return "browser";
-        return "engine";
-      }
-      function isBrowserHost() {
-        return getHost() === "browser";
-      }
-      function hasNativeWebApis() {
-        return getHost() !== "engine";
-      }
-      function hasNativeStorage() {
-        return getHost() === "browser";
-      }
-    }
-  });
-
   // ../../fuickjs_framework/fuickjs/dist/polyfill/globals.js
   var require_globals = __commonJS({
     "../../fuickjs_framework/fuickjs/dist/polyfill/globals.js"(exports) {
@@ -11343,6 +11430,8 @@ ${stack}`;
           globalThis.clearTimeout = Timer.clearTimeout;
           globalThis.setInterval = Timer.setInterval;
           globalThis.clearInterval = Timer.clearInterval;
+          globalThis.setImmediate = Timer.setImmediate;
+          globalThis.clearImmediate = Timer.clearImmediate;
           globalThis.fetch = fetch_1.fetch;
           globalThis.atob = base64_1.atob;
           globalThis.btoa = base64_1.btoa;
@@ -13157,9 +13246,9 @@ ${stack}`;
           }
           function reconcileChildrenIterator(returnFiber, currentFirstChild, newChildren, lanes) {
             if (null == newChildren) throw Error(formatProdErrorMessage(151));
-            for (var resultingFirstChild = null, previousNewFiber = null, oldFiber = currentFirstChild, newIdx = currentFirstChild = 0, nextOldFiber = null, step2 = newChildren.next(); null !== oldFiber && !step2.done; newIdx++, step2 = newChildren.next()) {
+            for (var resultingFirstChild = null, previousNewFiber = null, oldFiber = currentFirstChild, newIdx = currentFirstChild = 0, nextOldFiber = null, step = newChildren.next(); null !== oldFiber && !step.done; newIdx++, step = newChildren.next()) {
               oldFiber.index > newIdx ? (nextOldFiber = oldFiber, oldFiber = null) : nextOldFiber = oldFiber.sibling;
-              var newFiber = updateSlot(returnFiber, oldFiber, step2.value, lanes);
+              var newFiber = updateSlot(returnFiber, oldFiber, step.value, lanes);
               if (null === newFiber) {
                 null === oldFiber && (oldFiber = nextOldFiber);
                 break;
@@ -13170,26 +13259,26 @@ ${stack}`;
               previousNewFiber = newFiber;
               oldFiber = nextOldFiber;
             }
-            if (step2.done)
+            if (step.done)
               return deleteRemainingChildren(returnFiber, oldFiber), isHydrating && pushTreeFork(returnFiber, newIdx), resultingFirstChild;
             if (null === oldFiber) {
-              for (; !step2.done; newIdx++, step2 = newChildren.next())
-                step2 = createChild(returnFiber, step2.value, lanes), null !== step2 && (currentFirstChild = placeChild(
-                  step2,
+              for (; !step.done; newIdx++, step = newChildren.next())
+                step = createChild(returnFiber, step.value, lanes), null !== step && (currentFirstChild = placeChild(
+                  step,
                   currentFirstChild,
                   newIdx
-                ), null === previousNewFiber ? resultingFirstChild = step2 : previousNewFiber.sibling = step2, previousNewFiber = step2);
+                ), null === previousNewFiber ? resultingFirstChild = step : previousNewFiber.sibling = step, previousNewFiber = step);
               isHydrating && pushTreeFork(returnFiber, newIdx);
               return resultingFirstChild;
             }
-            for (oldFiber = mapRemainingChildren(oldFiber); !step2.done; newIdx++, step2 = newChildren.next())
-              step2 = updateFromMap(
+            for (oldFiber = mapRemainingChildren(oldFiber); !step.done; newIdx++, step = newChildren.next())
+              step = updateFromMap(
                 oldFiber,
                 returnFiber,
                 newIdx,
-                step2.value,
+                step.value,
                 lanes
-              ), null !== step2 && (shouldTrackSideEffects && null !== step2.alternate && oldFiber.delete(null === step2.key ? newIdx : step2.key), currentFirstChild = placeChild(step2, currentFirstChild, newIdx), null === previousNewFiber ? resultingFirstChild = step2 : previousNewFiber.sibling = step2, previousNewFiber = step2);
+              ), null !== step && (shouldTrackSideEffects && null !== step.alternate && oldFiber.delete(null === step.key ? newIdx : step.key), currentFirstChild = placeChild(step, currentFirstChild, newIdx), null === previousNewFiber ? resultingFirstChild = step : previousNewFiber.sibling = step, previousNewFiber = step);
             shouldTrackSideEffects && oldFiber.forEach(function(child) {
               return deleteChild(returnFiber, child);
             });
@@ -19124,14 +19213,14 @@ ${stack}`;
         }
         var exports2 = {};
         "use strict";
-        var React8 = require_react_production(), Scheduler = require_scheduler_production(), assign = Object.assign, REACT_LEGACY_ELEMENT_TYPE = Symbol.for("react.element"), REACT_ELEMENT_TYPE = Symbol.for("react.transitional.element"), REACT_PORTAL_TYPE = Symbol.for("react.portal"), REACT_FRAGMENT_TYPE = Symbol.for("react.fragment"), REACT_STRICT_MODE_TYPE = Symbol.for("react.strict_mode"), REACT_PROFILER_TYPE = Symbol.for("react.profiler"), REACT_CONSUMER_TYPE = Symbol.for("react.consumer"), REACT_CONTEXT_TYPE = Symbol.for("react.context"), REACT_FORWARD_REF_TYPE = Symbol.for("react.forward_ref"), REACT_SUSPENSE_TYPE = Symbol.for("react.suspense"), REACT_SUSPENSE_LIST_TYPE = Symbol.for("react.suspense_list"), REACT_MEMO_TYPE = Symbol.for("react.memo"), REACT_LAZY_TYPE = Symbol.for("react.lazy");
+        var React2 = require_react_production(), Scheduler = require_scheduler_production(), assign = Object.assign, REACT_LEGACY_ELEMENT_TYPE = Symbol.for("react.element"), REACT_ELEMENT_TYPE = Symbol.for("react.transitional.element"), REACT_PORTAL_TYPE = Symbol.for("react.portal"), REACT_FRAGMENT_TYPE = Symbol.for("react.fragment"), REACT_STRICT_MODE_TYPE = Symbol.for("react.strict_mode"), REACT_PROFILER_TYPE = Symbol.for("react.profiler"), REACT_CONSUMER_TYPE = Symbol.for("react.consumer"), REACT_CONTEXT_TYPE = Symbol.for("react.context"), REACT_FORWARD_REF_TYPE = Symbol.for("react.forward_ref"), REACT_SUSPENSE_TYPE = Symbol.for("react.suspense"), REACT_SUSPENSE_LIST_TYPE = Symbol.for("react.suspense_list"), REACT_MEMO_TYPE = Symbol.for("react.memo"), REACT_LAZY_TYPE = Symbol.for("react.lazy");
         Symbol.for("react.scope");
         var REACT_ACTIVITY_TYPE = Symbol.for("react.activity");
         Symbol.for("react.legacy_hidden");
         Symbol.for("react.tracing_marker");
         var REACT_MEMO_CACHE_SENTINEL = Symbol.for("react.memo_cache_sentinel");
         Symbol.for("react.view_transition");
-        var MAYBE_ITERATOR_SYMBOL = Symbol.iterator, REACT_CLIENT_REFERENCE = Symbol.for("react.client.reference"), isArrayImpl = Array.isArray, ReactSharedInternals = React8.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE, rendererVersion = $$$config.rendererVersion, rendererPackageName = $$$config.rendererPackageName, extraDevToolsConfig = $$$config.extraDevToolsConfig, getPublicInstance = $$$config.getPublicInstance, getRootHostContext = $$$config.getRootHostContext, getChildHostContext = $$$config.getChildHostContext, prepareForCommit = $$$config.prepareForCommit, resetAfterCommit = $$$config.resetAfterCommit, createInstance = $$$config.createInstance;
+        var MAYBE_ITERATOR_SYMBOL = Symbol.iterator, REACT_CLIENT_REFERENCE = Symbol.for("react.client.reference"), isArrayImpl = Array.isArray, ReactSharedInternals = React2.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE, rendererVersion = $$$config.rendererVersion, rendererPackageName = $$$config.rendererPackageName, extraDevToolsConfig = $$$config.extraDevToolsConfig, getPublicInstance = $$$config.getPublicInstance, getRootHostContext = $$$config.getRootHostContext, getChildHostContext = $$$config.getChildHostContext, prepareForCommit = $$$config.prepareForCommit, resetAfterCommit = $$$config.resetAfterCommit, createInstance = $$$config.createInstance;
         $$$config.cloneMutableInstance;
         var appendInitialChild = $$$config.appendInitialChild, finalizeInitialChildren = $$$config.finalizeInitialChildren, shouldSetTextContent = $$$config.shouldSetTextContent, createTextInstance = $$$config.createTextInstance;
         $$$config.cloneMutableTextInstance;
@@ -19959,55 +20048,36 @@ ${stack}`;
         return true;
       }
       var DSL_EQUAL_OPTIONS = { treatFunctionsAsEqual: true };
+      var EMPTY_HOST_CONTEXT = Object.freeze({});
       function diffProps(oldProps, newProps) {
         const updatePayload = [];
-        let hasChanges = false;
-        let hasDslChanges = false;
-        for (const key in oldProps) {
-          if (key === "children")
+        const keys = /* @__PURE__ */ new Set([...Object.keys(oldProps), ...Object.keys(newProps)]);
+        for (const key of keys) {
+          if (key === "children" || key === "itemBuilder")
             continue;
-          if (!(key in newProps)) {
-            updatePayload.push(key, null);
-            hasChanges = true;
-            hasDslChanges = true;
-          } else if (oldProps[key] !== newProps[key]) {
-            const oldVal = oldProps[key];
-            const newVal = newProps[key];
-            if (typeof oldVal === "function" && typeof newVal === "function") {
-              updatePayload.push(key, newVal);
-              hasChanges = true;
-              if (key === "itemBuilder") {
-                hasDslChanges = true;
-              }
-            } else if (react_1.default.isValidElement(oldVal) || react_1.default.isValidElement(newVal)) {
-              updatePayload.push(key, newVal);
-              hasChanges = true;
-              hasDslChanges = true;
-            } else if (oldVal && newVal && typeof oldVal === "object" && typeof newVal === "object") {
-              if (!deepEqual(oldVal, newVal)) {
-                updatePayload.push(key, newVal);
-                hasChanges = true;
-                if (!deepEqual(oldVal, newVal, DSL_EQUAL_OPTIONS)) {
-                  hasDslChanges = true;
-                }
-              }
-            } else {
-              updatePayload.push(key, newVal);
-              hasChanges = true;
-              hasDslChanges = true;
-            }
-          }
-        }
-        for (const key in newProps) {
-          if (key === "children")
+          const hasOld = Object.prototype.hasOwnProperty.call(oldProps, key);
+          const hasNew = Object.prototype.hasOwnProperty.call(newProps, key);
+          const oldVal = oldProps[key];
+          const newVal = newProps[key];
+          if (!hasOld || !hasNew) {
+            updatePayload.push(key, hasNew ? newVal : null);
             continue;
-          if (!(key in oldProps)) {
-            updatePayload.push(key, newProps[key]);
-            hasChanges = true;
-            hasDslChanges = true;
           }
+          if (oldVal === newVal)
+            continue;
+          if (typeof oldVal === "function" && typeof newVal === "function")
+            continue;
+          if (react_1.default.isValidElement(oldVal) || react_1.default.isValidElement(newVal)) {
+            updatePayload.push(key, newVal);
+            continue;
+          }
+          if (oldVal && newVal && typeof oldVal === "object" && typeof newVal === "object") {
+            if (deepEqual(oldVal, newVal, DSL_EQUAL_OPTIONS))
+              continue;
+          }
+          updatePayload.push(key, newVal);
         }
-        return hasChanges ? { payload: updatePayload, hasDslChanges } : null;
+        return updatePayload;
       }
       var createHostConfig = () => {
         let currentUpdatePriority = 16;
@@ -20089,8 +20159,12 @@ ${stack}`;
           },
           waitForCommitToBeReady: () => null,
           getPublicInstance: (inst) => inst,
-          getRootHostContext: (_root) => null,
-          getChildHostContext: (_parentHostContext, _type, _root) => null,
+          // 本 renderer 不需要 host context（没有 HTML 那样的命名空间切换），但**不能
+          // 返回 null**：null 正是 React 的「没有 context」哨兵，requiredContext() 会对每
+          // 次 getHostContext() 打一条 "Expected host context to exist" 错误。返回同一个
+          // 常量即可 —— 身份不变，React 才不会把它当成 context 变化而重新处理子树。
+          getRootHostContext: (_root) => EMPTY_HOST_CONTEXT,
+          getChildHostContext: (parentHostContext, _type, _root) => parentHostContext,
           shouldSetTextContent: (_type, _props) => false,
           createInstance: (type, props, container) => {
             return container.createInstance(type, props);
@@ -20102,9 +20176,6 @@ ${stack}`;
             child.parent = parent;
             parent.children.push(child);
             parent.invalidateDslCache();
-            if (parent.container) {
-              parent.container.markChanged(parent);
-            }
           },
           finalizeInitialChildren: (_instance, _type, _props, _rootContainer, _hostContext) => false,
           appendChildToContainer: (container, child) => {
@@ -20154,7 +20225,7 @@ ${stack}`;
             instance.destroy();
           },
           clearContainer: (container) => {
-            container.root = null;
+            container.clearRoot();
           },
           // React 19: prepareUpdate's return value (updatePayload) is no longer passed to
           // commitUpdate, so there is no benefit to diffing here. Always return a truthy
@@ -20163,22 +20234,18 @@ ${stack}`;
           commitUpdate: (instance, arg2, arg3, arg4, arg5) => {
             const oldProps = typeof arg3 === "string" ? arg4 : arg3;
             const newProps = typeof arg3 === "string" ? arg5 : arg4;
-            const result = diffProps(oldProps, newProps);
-            if (!result)
+            const payload = diffProps(oldProps, newProps);
+            instance.updateProps(newProps);
+            if (payload.length === 0)
               return;
-            const { payload, hasDslChanges } = result;
-            instance.applyProps(newProps, hasDslChanges);
-            if (hasDslChanges && instance.container) {
+            instance.invalidateDslCache();
+            if (instance.container) {
               const container = instance.container;
               if (instance === container.root) {
                 const changedKeys = payload.filter((_, i) => i % 2 === 0);
                 (0, log_1.perfLog)(`[HostConfig] markChanged ROOT node=${instance.id} type=${instance.type} due to DSL changes in props: ${changedKeys.join(",")}`);
               }
-              if (typeof container.recordUpdate === "function") {
-                container.recordUpdate(instance, payload);
-              } else {
-                container.markChanged(instance);
-              }
+              container.recordUpdate(instance, payload, oldProps);
             }
           },
           commitTextUpdate: (textInstance, _oldText, newText) => {
@@ -20218,12 +20285,9 @@ ${stack}`;
   var require_node = __commonJS({
     "../../fuickjs_framework/fuickjs/dist/core/node.js"(exports) {
       "use strict";
-      var __importDefault = exports && exports.__importDefault || function(mod) {
-        return mod && mod.__esModule ? mod : { "default": mod };
-      };
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.Node = exports.TEXT_TYPE = void 0;
-      var react_1 = __importDefault(require_react_production());
+      exports.resolveBundleAssetPath = resolveBundleAssetPath;
       var PageContainer_1 = require_PageContainer();
       var constants_1 = require_constants();
       exports.TEXT_TYPE = "Text";
@@ -20239,11 +20303,9 @@ ${stack}`;
         const rel = src.replace(/^\.?\//, "");
         return `file://${root}/assets/${rel}`;
       }
-      var IMAGE_ASSET_PROP_KEYS = ["src", "url", "errorSrc", "errorUrl"];
       var Node = class {
         constructor(type, props, container) {
           this.children = [];
-          this.eventKeys = /* @__PURE__ */ new Set();
           this._dslCache = null;
           this._dslCacheDirty = true;
           this._childrenDslCacheDirty = true;
@@ -20254,38 +20316,29 @@ ${stack}`;
           this.container?.registerNode(this);
           this.applyProps(props);
         }
+        applyProps(newProps) {
+          this.replaceProps(newProps);
+          this.invalidateDslCache();
+        }
         /**
-         * 应用新 props。
-         * @param hasDslChanges 本次更新是否包含影响 DSL 的变更。默认 true（首次挂载/结构变更）。
-         *   当仅有回调函数引用变化时（hostConfig.diffProps 判定 hasDslChanges=false），
-         *   DSL 序列化结果不变——事件在 DSL 中表示为 { nodeId, eventKey, ... } 协议对象，
-         *   不内嵌函数体，调用时按 (nodeId, eventKey) 在回调表中查找。
-         *   因此此时无需失效 DSL 缓存，仅需照常重注册回调。
+         * 替换节点当前 props，但不使 DSL 缓存失效。事件派发直接读取这里的最新值，
+         * 所以仅函数引用变化时只需调用本方法，不必产生 UPDATE。
          */
-        applyProps(newProps, hasDslChanges = true) {
-          const oldRefId = this.props?.refId;
-          if (oldRefId && typeof oldRefId === "string") {
-            this.container?.unregisterNode(this);
-          }
-          this.clearCallbacks();
-          this.props = {};
+        updateProps(newProps) {
+          this.replaceProps(newProps);
+        }
+        replaceProps(newProps) {
+          const oldRefId = typeof this.props.refId === "string" ? this.props.refId : void 0;
+          const nextProps = {};
           if (newProps) {
-            const propKeys = Object.keys(newProps);
-            for (const key of propKeys) {
-              if (key === "children")
-                continue;
-              const value = newProps[key];
-              this.props[key] = value;
-            }
-            if (!this.container?.isFirstRender) {
-              this.registerCallbacksRecursive(newProps);
+            for (const key of Object.keys(newProps)) {
+              if (key !== "children")
+                nextProps[key] = newProps[key];
             }
           }
-          this.container?.registerNode(this);
-          if (hasDslChanges) {
-            this._dslCacheDirty = true;
-            this._invalidateParentDslCache();
-          }
+          this.props = nextProps;
+          const newRefId = typeof nextProps.refId === "string" ? nextProps.refId : void 0;
+          this.container?.updateRefIdIndex(this, oldRefId, newRefId);
         }
         _isTransparent() {
           return (0, constants_1.isTransparentType)(this.type);
@@ -20312,52 +20365,6 @@ ${stack}`;
           this._dslCacheDirty = true;
           this._invalidateParentDslCache();
         }
-        registerCallbacksRecursive(obj, initialPath = "") {
-          const stack = [{ obj, path: initialPath }];
-          while (stack.length > 0) {
-            const { obj: currentObj, path: currentPath } = stack.pop();
-            if (!currentObj || typeof currentObj !== "object")
-              continue;
-            if (react_1.default.isValidElement(currentObj))
-              continue;
-            if (Array.isArray(currentObj)) {
-              for (let i = currentObj.length - 1; i >= 0; i--) {
-                stack.push({
-                  obj: currentObj[i],
-                  path: currentPath ? `${currentPath}[${i}]` : `[${i}]`
-                });
-              }
-              continue;
-            }
-            const objRecord = currentObj;
-            for (const key in objRecord) {
-              if (currentPath === "" && (key === "children" || key === "key" || key === "ref" || key === "isBoundary"))
-                continue;
-              if (key === "itemBuilder")
-                continue;
-              const value = objRecord[key];
-              const fullKey = currentPath ? `${currentPath}.${key}` : key;
-              if (typeof value === "function") {
-                this.saveCallback(fullKey, value);
-              } else if (value && typeof value === "object") {
-                stack.push({ obj: value, path: fullKey });
-              }
-            }
-          }
-        }
-        saveCallback(key, fn) {
-          this.eventKeys.add(key);
-          this.container?.registerCallback(this.id, key, fn);
-        }
-        clearCallbacks() {
-          if (this.container && this.eventKeys.size > 0) {
-            this.container.clearNodeCallbacks(this.id);
-          }
-          this.eventKeys.clear();
-        }
-        getCallback(key) {
-          return this.container?.getCallback(this.id, key);
-        }
         toDsl(depth = 0) {
           if (depth > PageContainer_1.PageContainer.MAX_ELEMENT_DEPTH) {
             console.warn(`[Node] toDsl depth exceeded ${PageContainer_1.PageContainer.MAX_ELEMENT_DEPTH} at node id=${this.id} type=${this.type}; truncating`);
@@ -20371,31 +20378,27 @@ ${stack}`;
           if (!type)
             return null;
           const props = this.container ? this.container.processProps(this.id, this.props, type) : {};
-          if (type === "Image") {
-            for (const k of IMAGE_ASSET_PROP_KEYS) {
-              if (props[k] !== void 0) {
-                props[k] = resolveBundleAssetPath(props[k]);
-              }
-            }
-          }
           const refId = this.props?.refId;
           const children = [];
+          let slots;
           for (const child of this.children) {
             if ((0, constants_1.isTransparentType)(child.type)) {
               const propsKey = child.props?.propsKey;
               if (propsKey) {
-                const propChildren = child.children.map((c) => c.toDsl(depth + 2)).filter((c) => c !== null);
-                if (propChildren.length > 0) {
-                  const newValue = propChildren.length === 1 ? propChildren[0] : propChildren;
-                  if (props[propsKey]) {
-                    if (Array.isArray(props[propsKey])) {
-                      props[propsKey].push(newValue);
-                    } else {
-                      props[propsKey] = [props[propsKey], newValue];
-                    }
-                  } else {
-                    props[propsKey] = newValue;
+                if (Object.prototype.hasOwnProperty.call(props, propsKey)) {
+                  console.warn(`[Node] Slot "${propsKey}" overrides a same-named prop on node id=${this.id} type=${this.type}`);
+                  delete props[propsKey];
+                }
+                for (const slotChild of child.children) {
+                  if ((0, constants_1.isTransparentType)(slotChild.type)) {
+                    console.warn(`[Node] Nested FlutterProps is not supported at node id=${slotChild.id}; ignoring`);
+                    continue;
                   }
+                  const slotDsl = slotChild.toDsl(depth + 2);
+                  if (slotDsl === null)
+                    continue;
+                  slots ?? (slots = {});
+                  (slots[propsKey] ?? (slots[propsKey] = [])).push(slotDsl);
                 }
               }
             } else {
@@ -20411,6 +20414,9 @@ ${stack}`;
             props,
             children
           };
+          if (slots) {
+            result.slots = slots;
+          }
           if (refId) {
             const rawRefId = String(refId);
             const pageId = this.container?.pageId || 0;
@@ -20428,7 +20434,6 @@ ${stack}`;
           const stack = [this];
           while (stack.length > 0) {
             const node = stack.pop();
-            node.clearCallbacks();
             node.container?.unregisterNode(node);
             node._dslCache = null;
             node._dslCacheDirty = true;
@@ -20455,12 +20460,9 @@ ${stack}`;
       var UIService = class {
         // 异步 fire-and-forget：JS 不阻塞等 Dart 主线程消费完成。
         // Worker isolate 单线程串行处理 onCallNativeAsync，保证调用到达 Dart 的顺序与 JS 发起顺序一致，
-        // 因此 renderUI → patchUI/patchOps → componentCommand 之间无需额外同步。
+        // 因此 renderUI → patchOps → componentCommand 之间无需额外同步。
         static renderUI(pageId, renderData) {
           void dartCallNativeAsync("UI.renderUI", { pageId, renderData });
-        }
-        static patchUI(pageId, patches) {
-          void dartCallNativeAsync("UI.patchUI", { pageId, patches });
         }
         static patchOps(pageId, ops) {
           void dartCallNativeAsync("UI.patchOps", { pageId, ops });
@@ -20494,8 +20496,8 @@ ${stack}`;
          * 同步获取当前页面的主题快照（来自宿主 ThemeData）。
          * 主题切换时由 Flutter 端推送 'themeChange' 事件，配合 useTheme hook 触发重渲染。
          *
-         * 注意：worker isolate 中 UIService 未注册,sync 路径会 fallback 到主 isolate 并返回 Promise,
-         * 把 Promise 当对象用会得到 undefined。必须走 async 路径。
+         * 注意：worker isolate 中 UIService 未注册,用同步桥 dartCallNative 调会直接抛错,
+         * 必须走 async 路径。
          */
         static getTheme(pageId) {
           return dartCallNativeAsync("UI.getTheme", { pageId });
@@ -20504,8 +20506,8 @@ ${stack}`;
          * 同步获取当前页面的 MediaQuery 快照（屏幕尺寸、暗黑模式、键盘弹起等）。
          * 屏幕旋转 / 键盘 / 暗黑切换时由 Flutter 端推送 'mediaQueryChange' 事件。
          *
-         * 注意：worker isolate 中 UIService 未注册,sync 路径会 fallback 到主 isolate 并返回 Promise,
-         * 把 Promise 当 Map 用会得到 undefined。这里必须走 async 路径,等真实数据回来后再读。
+         * 注意：worker isolate 中 UIService 未注册,用同步桥 dartCallNative 调会直接抛错,
+         * 这里必须走 async 路径,等真实数据回来后再读。
          */
         static getMediaQuery(pageId) {
           return dartCallNativeAsync("UI.getMediaQuery", { pageId });
@@ -20529,7 +20531,11 @@ ${stack}`;
           this.mutationQueue = [];
           this.container = container;
         }
-        recordUpdate(node, updatePayload) {
+        recordUpdate(node, updatePayload, oldProps) {
+          if ((0, constants_1.isTransparentType)(node.type)) {
+            this.recordFlutterPropsKeyChange(node, oldProps);
+            return;
+          }
           const props = {};
           for (let i = 0; i < updatePayload.length; i += 2) {
             const key = updatePayload[i];
@@ -20540,63 +20546,160 @@ ${stack}`;
           }
           const processed = this.container.processProps(node.id, props, node.type);
           this.mutationQueue.push({ type: 1, id: node.id, props: processed });
-          const flutterProps = this.getFlutterPropsAncestor(node);
-          if (flutterProps) {
-            this.recordHostUpdateFromFlutterProps(flutterProps);
-          }
-          this.enqueueBoundaryRefresh(node);
         }
         recordInsert(parent, child, index) {
-          const flutterProps = this.getFlutterPropsAncestor(parent);
-          if (flutterProps) {
-            this.recordHostUpdateFromFlutterProps(flutterProps);
+          if ((0, constants_1.isTransparentType)(parent.type)) {
+            this.recordSlotInsert(parent, child);
             return;
           }
           if ((0, constants_1.isTransparentType)(child.type)) {
-            this.recordHostUpdateFromFlutterProps(child);
-            return;
-          }
-          if ((0, constants_1.isTransparentType)(parent.type)) {
-            this.recordHostUpdateFromFlutterProps(parent);
+            this.recordFlutterPropsInsert(child);
             return;
           }
           const childDsl = child.toDsl();
           this.mutationQueue.push({
             type: 2,
             parentId: parent.id,
+            slot: "",
             childId: child.id,
             index,
             childDsl
           });
-          this.enqueueBoundaryRefresh(parent);
         }
         recordRemoval(parent, child) {
-          const flutterProps = this.getFlutterPropsAncestor(parent);
-          if (flutterProps) {
-            this.recordHostUpdateFromFlutterProps(flutterProps);
+          if ((0, constants_1.isTransparentType)(parent.type)) {
+            this.recordSlotRemoval(parent, child);
             return;
           }
           if ((0, constants_1.isTransparentType)(child.type)) {
-            this.recordHostUpdateFromFlutterProps(child);
+            this.recordFlutterPropsRemoval(child);
             return;
           }
-          if ((0, constants_1.isTransparentType)(parent.type)) {
-            this.recordHostUpdateFromFlutterProps(parent);
-            return;
-          }
-          this.mutationQueue.push({ type: 3, parentId: parent.id, childId: child.id });
-          this.enqueueBoundaryRefresh(parent);
+          this.mutationQueue.push({ type: 3, parentId: parent.id, slot: "", childId: child.id });
         }
-        ///如果是属性节点，要找到最近的非props节点，比如 appbar的title属性，要找到appbar节点
-        getFlutterPropsAncestor(node) {
-          let current = node;
-          while (current) {
-            if ((0, constants_1.isTransparentType)(current.type)) {
-              return current;
+        recordMove(parent, child, index) {
+          if ((0, constants_1.isTransparentType)(parent.type)) {
+            const host = parent.parent;
+            const slot = this.getPropsKey(parent);
+            if (!host || !slot || (0, constants_1.isTransparentType)(host.type)) {
+              this.warnInvalidFlutterProps(parent);
+              return;
             }
-            current = current.parent || null;
+            this.mutationQueue.push({
+              type: 4,
+              parentId: host.id,
+              childId: child.id,
+              index: this.slotIndex(parent, child),
+              slot
+            });
+            return;
           }
-          return null;
+          if ((0, constants_1.isTransparentType)(child.type)) {
+            this.recordFlutterPropsRemoval(child);
+            this.recordFlutterPropsInsert(child);
+            return;
+          }
+          this.mutationQueue.push({
+            type: 4,
+            parentId: parent.id,
+            childId: child.id,
+            index,
+            slot: ""
+          });
+        }
+        recordFlutterPropsKeyChange(node, oldProps) {
+          const oldKey = typeof oldProps?.propsKey === "string" ? oldProps.propsKey : void 0;
+          const newKey = this.getPropsKey(node);
+          if (oldKey === newKey)
+            return;
+          const host = node.parent;
+          if (!host || (0, constants_1.isTransparentType)(host.type)) {
+            this.warnInvalidFlutterProps(node);
+            return;
+          }
+          if (oldKey) {
+            for (const child of node.children) {
+              this.mutationQueue.push({ type: 3, parentId: host.id, slot: oldKey, childId: child.id });
+            }
+          }
+          if (newKey) {
+            for (const child of node.children) {
+              this.pushSlotInsert(host, node, newKey, child);
+            }
+          }
+        }
+        recordFlutterPropsInsert(node) {
+          const host = node.parent;
+          const slot = this.getPropsKey(node);
+          if (!host || !slot || (0, constants_1.isTransparentType)(host.type)) {
+            this.warnInvalidFlutterProps(node);
+            return;
+          }
+          for (const child of node.children) {
+            this.pushSlotInsert(host, node, slot, child);
+          }
+        }
+        recordFlutterPropsRemoval(node) {
+          const host = node.parent;
+          const slot = this.getPropsKey(node);
+          if (!host || !slot || (0, constants_1.isTransparentType)(host.type)) {
+            this.warnInvalidFlutterProps(node);
+            return;
+          }
+          for (const child of node.children) {
+            this.mutationQueue.push({ type: 3, parentId: host.id, slot, childId: child.id });
+          }
+        }
+        recordSlotInsert(flutterProps, child) {
+          const host = flutterProps.parent;
+          const slot = this.getPropsKey(flutterProps);
+          if (!host || !slot || (0, constants_1.isTransparentType)(child.type) || (0, constants_1.isTransparentType)(host.type)) {
+            this.warnInvalidFlutterProps(flutterProps);
+            return;
+          }
+          this.pushSlotInsert(host, flutterProps, slot, child);
+        }
+        pushSlotInsert(host, flutterProps, slot, child) {
+          this.mutationQueue.push({
+            type: 2,
+            parentId: host.id,
+            slot,
+            childId: child.id,
+            index: this.slotIndex(flutterProps, child),
+            childDsl: child.toDsl()
+          });
+        }
+        recordSlotRemoval(flutterProps, child) {
+          const host = flutterProps.parent;
+          const slot = this.getPropsKey(flutterProps);
+          if (!host || !slot || (0, constants_1.isTransparentType)(host.type)) {
+            this.warnInvalidFlutterProps(flutterProps);
+            return;
+          }
+          this.mutationQueue.push({ type: 3, parentId: host.id, slot, childId: child.id });
+        }
+        slotIndex(flutterProps, child) {
+          const host = flutterProps.parent;
+          const slot = this.getPropsKey(flutterProps);
+          if (!host || !slot)
+            return 0;
+          let index = 0;
+          for (const sibling of host.children) {
+            if (sibling === flutterProps) {
+              const localIndex = flutterProps.children.indexOf(child);
+              return index + Math.max(localIndex, 0);
+            }
+            if ((0, constants_1.isTransparentType)(sibling.type) && this.getPropsKey(sibling) === slot) {
+              index += sibling.children.length;
+            }
+          }
+          return index;
+        }
+        getPropsKey(node) {
+          return typeof node.props.propsKey === "string" && node.props.propsKey.length > 0 ? node.props.propsKey : void 0;
+        }
+        warnInvalidFlutterProps(node) {
+          console.warn(`[IncrementalStrategy] FlutterProps id=${node.id} must be a direct child of a host node and have propsKey`);
         }
         clear() {
           this.mutationQueue = [];
@@ -20624,6 +20727,7 @@ ${stack}`;
               lastUpdateIndexById.set(key, optimizedOps.length);
               optimizedOps.push(op);
             } else {
+              lastUpdateIndexById.clear();
               optimizedOps.push(op);
             }
           }
@@ -20633,9 +20737,11 @@ ${stack}`;
               if (op.type === 1) {
                 flattenedOps.push(1, op.id, op.props);
               } else if (op.type === 2) {
-                flattenedOps.push(2, op.parentId, op.childId, op.index, op.childDsl);
+                flattenedOps.push(2, op.parentId, op.slot, op.childId, op.index, op.childDsl);
               } else if (op.type === 3) {
-                flattenedOps.push(3, op.parentId, op.childId);
+                flattenedOps.push(3, op.parentId, op.slot, op.childId);
+              } else if (op.type === 4) {
+                flattenedOps.push(4, op.parentId, op.childId, op.index, op.slot);
               }
             }
           }
@@ -20644,118 +20750,6 @@ ${stack}`;
           const sendEnd = Date.now();
           (0, log_1.perfLog)(`[Perf] page=${pageId} commit(patchOps) total=${sendEnd - commitStart}ms (sendToFlutter=${sendEnd - sendStart}ms, ops=${flattenedOps.length})`);
           this.mutationQueue = [];
-        }
-        getBoundaryNode(node) {
-          if (!node)
-            return null;
-          let current = node;
-          while (current.parent && !current.props?.isBoundary) {
-            current = current.parent;
-          }
-          return current;
-        }
-        enqueueBoundaryRefresh(node) {
-          const boundary = this.getBoundaryNode(node);
-          if (boundary && boundary !== node) {
-            this.mutationQueue.push({ type: 1, id: boundary.id, props: {} });
-          }
-        }
-        /**
-           * 在 fuickjs 的架构中， 依次（递归）触发刷新 是确保 DSL 数据一致性 和 Flutter 组件状态同步 的核心机制。以下是为什么要这么做的深度解析：
-        
-        ### 1. 维护 DSL 的层级一致性
-        在 Flutter 侧，像 AppBar 这样的组件并不是作为 Scaffold 的子节点（Children）存在的，而是作为 Scaffold 的一个 属性（Property） 。
-        
-        当你在 JS 层嵌套组件时，结构如下：
-        
-        - Scaffold (Host A)
-          - FlutterProps (key: 'appBar')
-            - AppBar (Host B)
-              - FlutterProps (key: 'title')
-                - Text (Node C)
-        如果不递归更新：
-        
-        1. 当 Text (Node C) 变化时，如果只更新 AppBar (Host B) 的 title 属性。
-        2. Scaffold (Host A) 里的 props['appBar'] 仍然保存着 AppBar 的 旧版本 DSL 。
-        3. 一旦 Scaffold 触发任何重绘（比如背景色变了），它会重新解析自己的 props 。此时它拿到旧的 appBar DSL 并传给 Flutter，Flutter 会根据旧 DSL 还原 AppBar ，导致你之前的 title 更新被 覆盖（回滚） 。
-        递归更新的作用： 通过递归调用 recordHostUpdateFromFlutterProps ，我们确保了：
-        
-        - AppBar 的 title 属性更新了。
-        - Scaffold 的 appBar 属性也同步更新为包含新标题的 AppBar DSL。
-        - 整个路径上的所有祖先节点都持有最新的数据镜像。
-        ### 2. 触发正确的重绘边界 (Boundary)
-        Flutter 端的 FuickNode 只有在被标记为 isBoundary 时才会有对应的 StatefulWidget 和 setState 能力。
-        
-        - 很多时候，内部的小组件（如 Text ）并不是 Boundary。
-        - 真正持有刷新能力的是外层的 AppBar 或 Scaffold （它们在 AppBar.tsx 和 Scaffold.tsx 中都被标记了 isBoundary: true ）。
-        依次触发刷新 确保了更新信号能从最底层的变更点，一直传递到最近的那个 有能力执行刷新的祖先节点 。
-        
-        ### 3. 解决 Flutter 属性节点的特殊性
-        在 Flutter 中， appBar 属性通常要求是一个 PreferredSizeWidget 。在 scaffold_parser.dart 中可以看到，它是通过 factory.build 实时构建的。
-        
-        如果祖先节点（Scaffold）不知道其属性内部发生了变化，它就不会重新调用 build 来生成新的 appBar 实例，导致 UI 停留在旧状态。
-        
-        ### 总结
-        依次触发刷新是为了：
-        
-        1. 防丢失 ：防止父组件重绘时用旧 DSL 覆盖子组件的新状态。
-        2. 通信号 ：确保更新信号能触达到最近的 Boundary 节点。
-        3. 准同步 ：保证 Flutter 侧属性注入（Property Injection）逻辑能获取到最新的组件快照。
-           * @param flutterPropsNode
-           * @returns
-           */
-        recordHostUpdateFromFlutterProps(flutterPropsNode) {
-          const host = flutterPropsNode.parent;
-          if (!host)
-            return;
-          const propsKey = flutterPropsNode.props?.propsKey;
-          if (!propsKey)
-            return;
-          const groupedDsls = [];
-          const allValues = [];
-          let hasMultiple = false;
-          for (const child of host.children) {
-            if (!(0, constants_1.isTransparentType)(child.type))
-              continue;
-            if (child.props?.propsKey !== propsKey)
-              continue;
-            const childrenDsl = child.children.map((c) => c.toDsl()).filter((c) => c !== null);
-            if (childrenDsl.length > 0) {
-              groupedDsls.push(childrenDsl);
-              allValues.push(...childrenDsl);
-            }
-            if (child !== flutterPropsNode) {
-              hasMultiple = true;
-            }
-          }
-          let finalValue;
-          if (allValues.length === 0) {
-            finalValue = null;
-          } else if (allValues.length === 1 && !hasMultiple) {
-            const accumulatedValues = groupedDsls.map((dsls) => dsls.length === 1 ? dsls[0] : dsls);
-            if (accumulatedValues.length === 1) {
-              finalValue = accumulatedValues[0];
-            } else {
-              finalValue = accumulatedValues;
-            }
-          } else {
-            finalValue = allValues;
-          }
-          this.mutationQueue.push({
-            type: 1,
-            id: host.id,
-            props: { [propsKey]: finalValue }
-          });
-          if (host.parent) {
-            const parentFlutterProps = this.getFlutterPropsAncestor(host.parent);
-            if (parentFlutterProps) {
-              this.recordHostUpdateFromFlutterProps(parentFlutterProps);
-            } else {
-              this.enqueueBoundaryRefresh(host);
-            }
-          } else {
-            this.enqueueBoundaryRefresh(host);
-          }
         }
       };
       exports.IncrementalStrategy = IncrementalStrategy;
@@ -20785,121 +20779,12 @@ ${stack}`;
         if (t)
           t.sendEnd = Date.now();
       }
-      function report(pageId, path) {
+      function report(pageId, _path) {
         const t = timings[pageId];
         if (!t)
           return;
-        const end = Date.now();
-        const dslReady = t.dslReady ?? end;
-        const sendEnd = t.sendEnd ?? end;
         delete timings[pageId];
       }
-    }
-  });
-
-  // ../../fuickjs_framework/fuickjs/dist/strategies/DiffStrategy.js
-  var require_DiffStrategy = __commonJS({
-    "../../fuickjs_framework/fuickjs/dist/strategies/DiffStrategy.js"(exports) {
-      "use strict";
-      Object.defineProperty(exports, "__esModule", { value: true });
-      exports.DiffStrategy = void 0;
-      var UIService_1 = require_UIService();
-      var constants_1 = require_constants();
-      var log_1 = require_log();
-      var perf_timing_1 = require_perf_timing();
-      var DiffStrategy = class {
-        constructor(container) {
-          this.changedNodes = /* @__PURE__ */ new Set();
-          this.rendered = false;
-          this.container = container;
-        }
-        markChanged(node) {
-          if (!node)
-            return;
-          let current = node;
-          while (current.parent && !current.props?.isBoundary) {
-            current = current.parent;
-          }
-          this.changedNodes.add(current);
-          if (current === this.container.root) {
-            (0, log_1.perfLog)(`[JS Performance] Root node (id=${current.id}, type=${current.type}) marked as changed!`);
-          }
-        }
-        clear() {
-          this.changedNodes.clear();
-        }
-        commit() {
-          if (!this.container.root) {
-            return;
-          }
-          if (this.changedNodes.size === 0 && this.rendered) {
-            return;
-          }
-          const commitStart = Date.now();
-          const pageId = this.container.pageId;
-          const rootChanged = this.container.root && this.changedNodes.has(this.container.root);
-          if (!this.rendered || rootChanged) {
-            const dslStart = Date.now();
-            const dsl = this.container.root?.toDsl();
-            const dslEnd = Date.now();
-            (0, perf_timing_1.markDslReady)(pageId);
-            if (dsl && dsl.type) {
-              const sendStart = Date.now();
-              UIService_1.UIService.renderUI(Number(pageId), dsl);
-              const sendEnd = Date.now();
-              (0, perf_timing_1.markSendEnd)(pageId);
-              this.rendered = true;
-              (0, log_1.perfLog)(`[Perf] page=${pageId} commit(full) total=${sendEnd - commitStart}ms (toDsl=${dslEnd - dslStart}ms, sendToFlutter=${sendEnd - sendStart}ms)`);
-            }
-          } else {
-            const patches = [];
-            const processedNodes = /* @__PURE__ */ new Set();
-            const normalizedChangedNodes = /* @__PURE__ */ new Set();
-            for (const node of this.changedNodes) {
-              if ((0, constants_1.isTransparentType)(node.type) && node.parent) {
-                normalizedChangedNodes.add(node.parent);
-              } else {
-                normalizedChangedNodes.add(node);
-              }
-            }
-            const topLevelNodes = /* @__PURE__ */ new Set();
-            for (const node of normalizedChangedNodes) {
-              let isRedundant = false;
-              let current = node.parent;
-              while (current) {
-                if (normalizedChangedNodes.has(current)) {
-                  isRedundant = true;
-                  break;
-                }
-                current = current.parent;
-              }
-              if (!isRedundant) {
-                topLevelNodes.add(node);
-              }
-            }
-            const dslStart = Date.now();
-            for (const node of topLevelNodes) {
-              if (processedNodes.has(node.id))
-                continue;
-              const dsl = node.toDsl();
-              if (dsl) {
-                patches.push(dsl);
-                processedNodes.add(node.id);
-              }
-            }
-            const dslEnd = Date.now();
-            if (patches.length > 0) {
-              const sendStart = Date.now();
-              UIService_1.UIService.patchUI(Number(pageId), patches);
-              const sendEnd = Date.now();
-              const changedNodeTypes = Array.from(topLevelNodes).map((n) => n.type).join(", ");
-              (0, log_1.perfLog)(`[Perf] page=${pageId} commit(patchUI) nodes=${topLevelNodes.size} types=[${changedNodeTypes}] total=${sendEnd - commitStart}ms (toDsl=${dslEnd - dslStart}ms, sendToFlutter=${sendEnd - sendStart}ms)`);
-            }
-          }
-          this.clear();
-        }
-      };
-      exports.DiffStrategy = DiffStrategy;
     }
   });
 
@@ -20916,9 +20801,10 @@ ${stack}`;
       var node_1 = require_node();
       var constants_1 = require_constants();
       var IncrementalStrategy_1 = require_IncrementalStrategy();
-      var DiffStrategy_1 = require_DiffStrategy();
       var NativeEvent_1 = require_NativeEvent();
       var log_1 = require_log();
+      var UIService_1 = require_UIService();
+      var perf_timing_1 = require_perf_timing();
       var PageContainer = class _PageContainer {
         get nextNodeId() {
           return this._nextNodeId;
@@ -20934,32 +20820,52 @@ ${stack}`;
         }
         constructor(pageId) {
           this.root = null;
-          this.incrementalMode = true;
           this.dslCacheEnabled = true;
+          this.rendered = false;
           this.eventCallbacks = /* @__PURE__ */ new Map();
           this.onVisibleCallbacks = /* @__PURE__ */ new Set();
           this.onInvisibleCallbacks = /* @__PURE__ */ new Set();
           this.nodes = /* @__PURE__ */ new Map();
+          this.eventNodes = /* @__PURE__ */ new Map();
           this.nodesByRefId = /* @__PURE__ */ new Map();
           this._nextNodeId = 0;
           this._elementToDslNextNodeId = 1e8;
           this.itemSyntheticCallbackIds = /* @__PURE__ */ new Map();
+          this.nodeSyntheticCallbackIds = /* @__PURE__ */ new Map();
           this.isVisible = false;
-          this.isFirstRender = true;
           this.pageId = pageId;
           this.incrementalStrategy = new IncrementalStrategy_1.IncrementalStrategy(this);
-          this.diffStrategy = new DiffStrategy_1.DiffStrategy(this);
         }
         registerNode(node) {
           this.nodes.set(node.id, node);
-          if (node.props?.refId) {
-            this.nodesByRefId.set(String(node.props.refId), node);
-          }
+          this.registerEventNode(node);
+          const refId = typeof node.props.refId === "string" ? node.props.refId : void 0;
+          this.updateRefIdIndex(node, void 0, refId);
         }
         unregisterNode(node) {
           this.nodes.delete(node.id);
-          if (node.props?.refId) {
-            this.nodesByRefId.delete(String(node.props.refId));
+          this.unregisterEventNode(node);
+          const refId = typeof node.props.refId === "string" ? node.props.refId : void 0;
+          this.updateRefIdIndex(node, refId, void 0);
+          this.clearNodeSyntheticCallbacks(node.id);
+        }
+        registerEventNode(node) {
+          this.eventNodes.set(node.id, node);
+        }
+        unregisterEventNode(node) {
+          if (this.eventNodes.get(node.id) === node) {
+            this.eventNodes.delete(node.id);
+          }
+        }
+        findEventNode(nodeId) {
+          return this.eventNodes.get(nodeId);
+        }
+        updateRefIdIndex(node, oldRefId, newRefId) {
+          if (oldRefId && oldRefId !== newRefId && this.nodesByRefId.get(oldRefId) === node) {
+            this.nodesByRefId.delete(oldRefId);
+          }
+          if (newRefId) {
+            this.nodesByRefId.set(newRefId, node);
           }
         }
         getNodeByRefId(refId) {
@@ -21012,11 +20918,95 @@ ${stack}`;
           const range = this.itemSyntheticCallbackIds.get(itemKey);
           if (!range)
             return;
+          this.clearSyntheticRange(range);
+          this.itemSyntheticCallbackIds.delete(itemKey);
+        }
+        /**
+         * 给宿主 Node 的某个顶层 prop 的合成回调记账，并回收它上一轮那批。
+         *
+         * 元素型 prop（`<Scaffold appBar={<AppBar onTap={fn}/>}>`）走 [elementToDsl]，
+         * 每次序列化都会铸一批新的合成 nodeId 并把回调登记进去。合成 id 没有对应
+         * Node，不会被 `Node.destroy` 回收，于是宿主节点每更新一次就漏一批。
+         *
+         * 记账按 **(宿主 nodeId, 顶层 prop 名)**，而不是按宿主节点整体、也不是按完整
+         * prop 路径：
+         *  - 不按节点整体：增量 UPDATE 只带变更过的 key，没重新序列化的 prop 其旧合成
+         *    id 仍被 Flutter 持有（事件还会派发过来），一把清掉就等于把还在用的 appBar
+         *    回调删了；
+         *  - 不按完整路径：一来 `['a.b']` 和 `['a','b']` 拼出来的 key 会撞，二来
+         *    `actions={[<A/>,<B/>]}` 缩短成 `[<A/>]` 时 `actions[1]` 这条路径这轮压根
+         *    不会被访问，旧区间就永远留下了。顶层 prop 的值总是整体重新序列化，一个
+         *    区间盖住它整棵子树，缩短/置空都能收干净。
+         *
+         * [before] 是序列化该 prop 之前的 `elementToDslNextNodeId`。这一轮没铸出新 id
+         * （prop 改成了 null / 普通值 / 函数）时区间为空，只做回收。
+         *
+         * 先铸新、后清旧：合成 id 单调递增，两批必然不重叠。
+         */
+        trackSyntheticProp(nodeId, key, before) {
+          const after = this.elementToDslNextNodeId;
+          let perProp = this.nodeSyntheticCallbackIds.get(nodeId);
+          if (after <= before) {
+            const previous2 = perProp?.get(key);
+            if (!previous2)
+              return;
+            this.clearSyntheticRange(previous2);
+            perProp.delete(key);
+            if (perProp.size === 0)
+              this.nodeSyntheticCallbackIds.delete(nodeId);
+            return;
+          }
+          if (!perProp) {
+            perProp = /* @__PURE__ */ new Map();
+            this.nodeSyntheticCallbackIds.set(nodeId, perProp);
+          }
+          const previous = perProp.get(key);
+          if (previous)
+            this.clearSyntheticRange(previous);
+          perProp.set(key, [before + 1, after]);
+        }
+        /** 回收某个宿主 Node 所有元素型 prop 的合成回调（节点注销时）。 */
+        clearNodeSyntheticCallbacks(nodeId) {
+          const perProp = this.nodeSyntheticCallbackIds.get(nodeId);
+          if (!perProp)
+            return;
+          for (const range of perProp.values()) {
+            this.clearSyntheticRange(range);
+          }
+          this.nodeSyntheticCallbackIds.delete(nodeId);
+        }
+        /**
+         * 按区间清除合成 nodeId 的回调。
+         *
+         * 走 [clearNodeCallbacks] 而不是直接删 map：[ItemContainer] 把回调登记在主
+         * container 上，直接删自己的表会漏。
+         */
+        clearSyntheticRange(range) {
           const [start, end] = range;
           for (let id = start; id <= end; id++) {
-            this.eventCallbacks.delete(id);
+            this.clearNodeCallbacks(id);
           }
-          this.itemSyntheticCallbackIds.delete(itemKey);
+        }
+        /**
+         * 按 `pageId:refId:` 前缀批量回收无状态列表项的合成回调。
+         *
+         * [minIndex] > 0 时只回收下标 >= minIndex 的项（列表截断场景）。
+         */
+        clearItemSyntheticCallbacksByPrefix(prefix, minIndex = 0) {
+          const keys = [];
+          for (const key of this.itemSyntheticCallbackIds.keys()) {
+            if (!key.startsWith(prefix))
+              continue;
+            if (minIndex > 0) {
+              const index = Number(key.slice(prefix.length));
+              if (!Number.isFinite(index) || index < minIndex)
+                continue;
+            }
+            keys.push(key);
+          }
+          for (const key of keys) {
+            this.clearItemSyntheticCallbacks(key);
+          }
         }
         registerVisibleCallback(fn) {
           this.onVisibleCallbacks.add(fn);
@@ -21057,100 +21047,95 @@ ${stack}`;
             }
           });
         }
-        setIncrementalMode(enabled) {
-          this.incrementalMode = enabled;
-        }
         setDslCacheEnabled(enabled) {
           this.dslCacheEnabled = enabled;
         }
-        recordUpdate(node, updatePayload) {
-          if (this.incrementalMode) {
-            this.incrementalStrategy.recordUpdate(node, updatePayload);
-          } else {
-            this.diffStrategy.markChanged(node);
-          }
+        recordUpdate(node, updatePayload, oldProps) {
+          this.incrementalStrategy.recordUpdate(node, updatePayload, oldProps);
         }
         recordInsert(parent, child, index) {
-          if (this.incrementalMode) {
-            this.incrementalStrategy.recordInsert(parent, child, index);
-          } else {
-            this.diffStrategy.markChanged(parent);
-          }
+          this.incrementalStrategy.recordInsert(parent, child, index);
         }
         recordRemoval(parent, child) {
-          if (this.incrementalMode) {
-            this.incrementalStrategy.recordRemoval(parent, child);
-          } else {
-            this.diffStrategy.markChanged(parent);
-          }
+          this.incrementalStrategy.recordRemoval(parent, child);
         }
-        markChanged(node) {
-          if (this.isFirstRender) {
-            if (node)
-              this.diffStrategy.changedNodes.add(node);
-            return;
+        recordMove(parent, child, index) {
+          this.incrementalStrategy.recordMove(parent, child, index);
+        }
+        /**
+         * 将 React host tree 的 children 下标映射到 Flutter DSL children 下标。
+         *
+         * FlutterProps 等透明节点会被提升为宿主节点的命名属性，不会进入 DSL
+         * `children`。增量 INSERT 必须使用 Flutter 实际看到的下标，否则父节点前面
+         * 存在 appBar/drawer 等透明槽位时，insertBefore 会向后偏移。
+         */
+        visibleChildIndex(parent, rawIndex) {
+          let visibleIndex = 0;
+          const end = Math.min(Math.max(rawIndex, 0), parent.children.length);
+          for (let i = 0; i < end; i++) {
+            if (!(0, constants_1.isTransparentType)(parent.children[i].type)) {
+              visibleIndex++;
+            }
           }
-          this.diffStrategy.markChanged(node);
+          return visibleIndex;
         }
         createInstance(type, props) {
-          const node = new node_1.Node(type, props, this);
-          this.markChanged(node);
-          return node;
+          return new node_1.Node(type, props, this);
         }
         createTextInstance(text) {
-          const node = new node_1.Node(node_1.TEXT_TYPE, { text }, this);
-          this.markChanged(node);
-          return node;
+          return new node_1.Node(node_1.TEXT_TYPE, { text }, this);
         }
         appendChild(parent, child) {
-          if (child.parent) {
-            const oldIndex = child.parent.children.indexOf(child);
+          const oldParent = child.parent;
+          let sameParentMove = false;
+          if (oldParent) {
+            const oldIndex = oldParent.children.indexOf(child);
             if (oldIndex >= 0) {
-              child.parent.children.splice(oldIndex, 1);
-              child.parent.invalidateDslCache();
-              if (this.incrementalMode) {
-                this.recordRemoval(child.parent, child);
+              oldParent.children.splice(oldIndex, 1);
+              oldParent.invalidateDslCache();
+              if (oldParent === parent) {
+                sameParentMove = true;
               } else {
-                this.markChanged(child.parent);
+                this.recordRemoval(oldParent, child);
               }
             }
           } else {
             const oldIndex = parent.children.indexOf(child);
             if (oldIndex >= 0) {
               parent.children.splice(oldIndex, 1);
+              sameParentMove = true;
             }
           }
           child.parent = parent;
           parent.children.push(child);
           parent.invalidateDslCache();
-          if (this.incrementalMode) {
-            this.recordInsert(parent, child, parent.children.length - 1);
+          const rawIndex = parent.children.length - 1;
+          const index = this.visibleChildIndex(parent, rawIndex);
+          if (sameParentMove) {
+            this.recordMove(parent, child, index);
           } else {
-            this.markChanged(parent);
+            this.recordInsert(parent, child, index);
           }
         }
         insertBefore(parent, child, beforeChild) {
-          if (child.parent) {
-            const oldIndex = child.parent.children.indexOf(child);
+          const oldParent = child.parent;
+          let sameParentMove = false;
+          if (oldParent) {
+            const oldIndex = oldParent.children.indexOf(child);
             if (oldIndex >= 0) {
-              child.parent.children.splice(oldIndex, 1);
-              child.parent.invalidateDslCache();
-              if (child.parent !== parent) {
-                if (this.incrementalMode) {
-                  this.recordRemoval(child.parent, child);
-                } else {
-                  this.markChanged(child.parent);
-                }
+              oldParent.children.splice(oldIndex, 1);
+              oldParent.invalidateDslCache();
+              if (oldParent === parent) {
+                sameParentMove = true;
               } else {
-                if (this.incrementalMode) {
-                  this.recordRemoval(parent, child);
-                }
+                this.recordRemoval(oldParent, child);
               }
             }
           } else {
             const oldIndex = parent.children.indexOf(child);
             if (oldIndex >= 0) {
               parent.children.splice(oldIndex, 1);
+              sameParentMove = true;
             }
           }
           child.parent = parent;
@@ -21161,11 +21146,12 @@ ${stack}`;
             parent.children.push(child);
           }
           parent.invalidateDslCache();
-          if (this.incrementalMode) {
-            const newIndex = i >= 0 ? i : parent.children.length - 1;
-            this.recordInsert(parent, child, newIndex);
+          const rawIndex = i >= 0 ? i : parent.children.length - 1;
+          const index = this.visibleChildIndex(parent, rawIndex);
+          if (sameParentMove) {
+            this.recordMove(parent, child, index);
           } else {
-            this.markChanged(parent);
+            this.recordInsert(parent, child, index);
           }
         }
         removeChild(parent, child) {
@@ -21173,11 +21159,7 @@ ${stack}`;
           if (i >= 0)
             parent.children.splice(i, 1);
           parent.invalidateDslCache();
-          if (this.incrementalMode) {
-            this.recordRemoval(parent, child);
-          } else {
-            this.markChanged(parent);
-          }
+          this.recordRemoval(parent, child);
           child.destroy();
         }
         appendChildToContainer(child) {
@@ -21185,14 +21167,25 @@ ${stack}`;
             console.warn(`[PageContainer] Multiple container-level children are not supported on page ${this.pageId}: replacing root id=${this.root.id} type=${this.root.type} with id=${child.id} type=${child.type}. Previous sibling will not be rendered.`);
           }
           this.root = child;
-          this.markChanged(child);
-          this.diffStrategy.rendered = false;
+          this.rendered = false;
         }
         removeChildFromContainer(child) {
           if (this.root === child) {
             this.root = null;
           }
           child.destroy();
+        }
+        /** 清空 root 并销毁旧树（hostConfig 的 `clearContainer`）。 */
+        clearRoot() {
+          const previous = this.root;
+          this.root = null;
+          if (!previous)
+            return;
+          try {
+            previous.destroy();
+          } catch (e) {
+            console.error(`[PageContainer] Error destroying cleared root for page ${this.pageId}:`, e);
+          }
         }
         commitTextUpdate(node, text) {
           const oldText = node.props.text;
@@ -21201,24 +21194,26 @@ ${stack}`;
             return;
           node.props.text = newText;
           node.invalidateDslCache();
-          if (this.incrementalMode) {
-            this.recordUpdate(node, ["text", newText]);
-          } else {
-            this.markChanged(node);
-          }
+          this.recordUpdate(node, ["text", newText]);
         }
         commit() {
           const commitStart = Date.now();
           try {
-            if (!this.diffStrategy.rendered) {
-              this.diffStrategy.commit();
-            } else if (this.incrementalMode) {
-              this.incrementalStrategy.commit();
+            if (!this.rendered) {
+              const dslStart = Date.now();
+              const dsl = this.root?.toDsl();
+              const dslEnd = Date.now();
+              (0, perf_timing_1.markDslReady)(this.pageId);
+              if (dsl && dsl.type) {
+                const sendStart = Date.now();
+                UIService_1.UIService.renderUI(Number(this.pageId), dsl);
+                const sendEnd = Date.now();
+                (0, perf_timing_1.markSendEnd)(this.pageId);
+                this.rendered = true;
+                (0, log_1.perfLog)(`[Perf] page=${this.pageId} commit(full) total=${sendEnd - commitStart}ms (toDsl=${dslEnd - dslStart}ms, sendToFlutter=${sendEnd - sendStart}ms)`);
+              }
             } else {
-              this.diffStrategy.commit();
-            }
-            if (this.diffStrategy.rendered && this.isFirstRender) {
-              this.isFirstRender = false;
+              this.incrementalStrategy.commit();
             }
           } catch (e) {
             console.error(`[PageContainer] Error during commit for page ${this.pageId}:`, e);
@@ -21382,8 +21377,9 @@ ${stack}`;
         processProps(nodeId, props, nodeType, path = [], depth = 0, visited) {
           if (!props || typeof props !== "object")
             return props;
-          if (react_1.default.isValidElement(props))
+          if (react_1.default.isValidElement(props)) {
             return this.elementToDsl(props, depth + 1, visited);
+          }
           if (!visited)
             visited = /* @__PURE__ */ new WeakSet();
           if (visited.has(props)) {
@@ -21406,6 +21402,7 @@ ${stack}`;
           }
           const processedProps = {};
           const propsObj = props;
+          const trackSynthetic = path.length === 0 && this.nodes.has(nodeId);
           for (const key in propsObj) {
             if (path.length === 0 && (key === "children" || key === "key" || key === "ref" || key === "isBoundary"))
               continue;
@@ -21413,9 +21410,12 @@ ${stack}`;
               continue;
             }
             const value = propsObj[key];
+            const syntheticBefore = trackSynthetic ? this.elementToDslNextNodeId : 0;
             if (typeof value === "function") {
               const fullKey = this.buildPath(path, key);
-              this.registerCallback(nodeId, fullKey, value);
+              if (!this.nodes.has(nodeId)) {
+                this.registerCallback(nodeId, fullKey, value);
+              }
               processedProps[key] = {
                 id: Number(nodeId),
                 // 节点 ID
@@ -21434,6 +21434,8 @@ ${stack}`;
             } else {
               processedProps[key] = value;
             }
+            if (trackSynthetic)
+              this.trackSyntheticProp(nodeId, key, syntheticBefore);
           }
           return processedProps;
         }
@@ -21451,7 +21453,6 @@ ${stack}`;
           return result + (result ? `.${key}` : key);
         }
         clear() {
-          this.diffStrategy.clear();
           this.incrementalStrategy.clear();
         }
         /**
@@ -21469,9 +21470,11 @@ ${stack}`;
           }
           this.eventCallbacks.clear();
           this.itemSyntheticCallbackIds.clear();
+          this.nodeSyntheticCallbackIds.clear();
           this.onVisibleCallbacks.clear();
           this.onInvisibleCallbacks.clear();
           this.nodes.clear();
+          this.eventNodes.clear();
           this.nodesByRefId.clear();
           try {
             NativeEvent_1.NativeEvent.offAllForPage(this.pageId);
@@ -21503,17 +21506,9 @@ ${stack}`;
          * 标记初始渲染完成。
          * 由 ListItemManager.getItemDSL() 在 flushSync 后调用。
          * 之后的 commit() 调用将发送增量补丁到 Flutter。
-         *
-         * 必须同时置 isFirstRender = false：ItemContainer 重写了 commit()，
-         * 不会走 PageContainer.commit 里清除 isFirstRender 的逻辑。若不清除，
-         * 后续 Node.applyProps 会永远跳过 registerCallbacksRecursive，导致
-         * 「函数引用变化但节点自身无 DSL 变化」的更新不重注册回调，
-         * 事件 handler 持续引用首帧的旧闭包（stale closure）。
          */
         markInitialRenderDone() {
           this.initialRenderDone = true;
-          this.diffStrategy.rendered = true;
-          this.isFirstRender = false;
         }
         /**
          * 重写：初始渲染为空操作（DSL 由 toDsl() 手动提取），
@@ -21528,16 +21523,24 @@ ${stack}`;
             return;
           }
           try {
-            if (this.incrementalMode) {
-              this.incrementalStrategy.commit();
-            } else {
-              this.diffStrategy.commit();
-            }
+            this.incrementalStrategy.commit();
           } catch (e) {
             console.error(`[ItemContainer] Error during commit for page ${this.pageId}:`, e);
           } finally {
             this.clear();
           }
+        }
+        registerNode(node) {
+          super.registerNode(node);
+          this.mainContainer.registerEventNode(node);
+        }
+        unregisterNode(node) {
+          super.unregisterNode(node);
+          this.mainContainer.unregisterEventNode(node);
+        }
+        updateRefIdIndex(node, oldRefId, newRefId) {
+          super.updateRefIdIndex(node, oldRefId, newRefId);
+          this.mainContainer.updateRefIdIndex(node, oldRefId, newRefId);
         }
         /**
          * 重写：将事件回调注册到主 PageContainer。
@@ -21595,14 +21598,201 @@ ${stack}`;
     }
   });
 
+  // ../../fuickjs_framework/fuickjs/dist/theme/listRegistry.js
+  var require_listRegistry = __commonJS({
+    "../../fuickjs_framework/fuickjs/dist/theme/listRegistry.js"(exports) {
+      "use strict";
+      Object.defineProperty(exports, "__esModule", { value: true });
+      exports.registerThemeAwareList = registerThemeAwareList;
+      exports.unregisterThemeAwareList = unregisterThemeAwareList;
+      exports.clearNonStatefulListCaches = clearNonStatefulListCaches;
+      var UIService_1 = require_UIService();
+      var lists = /* @__PURE__ */ new Map();
+      function keyOf(pageId, refId) {
+        return `${pageId}:${refId}`;
+      }
+      function registerThemeAwareList(registration) {
+        lists.set(keyOf(registration.pageId, registration.refId), registration);
+        return () => unregisterThemeAwareList(registration.pageId, registration.refId);
+      }
+      function unregisterThemeAwareList(pageId, refId) {
+        lists.delete(keyOf(pageId, refId));
+      }
+      function clearNonStatefulListCaches() {
+        for (const list of lists.values()) {
+          if (list.stateful)
+            continue;
+          UIService_1.UIService.componentCommand(list.pageId, list.refId, "clearItemCache", {}, "ListView");
+        }
+      }
+    }
+  });
+
+  // ../../fuickjs_framework/fuickjs/dist/theme/Theme.js
+  var require_Theme = __commonJS({
+    "../../fuickjs_framework/fuickjs/dist/theme/Theme.js"(exports) {
+      "use strict";
+      Object.defineProperty(exports, "__esModule", { value: true });
+      exports.theme = exports.Theme = exports.DEFAULT_THEME_COLORS = exports.THEME_PERSIST_KEY = void 0;
+      var LocalStorageService_1 = require_LocalStorageService();
+      var listRegistry_1 = require_listRegistry();
+      exports.THEME_PERSIST_KEY = "fuickjs.theme.colors";
+      exports.DEFAULT_THEME_COLORS = {
+        primary: "#2196F3",
+        secondary: "#00BCD4",
+        success: "#4CAF50",
+        warning: "#FFC107",
+        danger: "#F44336",
+        background: "#FFFFFF",
+        surface: "#FFFFFF",
+        text: "#212121",
+        textSecondary: "#757575",
+        divider: "#E0E0E0"
+      };
+      var ThemeImpl = class {
+        constructor() {
+          this.colors = { ...exports.DEFAULT_THEME_COLORS };
+          this.listeners = /* @__PURE__ */ new Set();
+          this.defaultPersist = true;
+        }
+        /**
+         * 合并设置主题色。颜色完全在 JS 层解析:此处只是更新本地色表并通知订阅者
+         * (页面 ThemeBridge → 整页重渲染 → `theme.xxx` 重新求值出具体色值进 DSL),
+         * 同时让非 stateful 列表丢弃 Flutter 缓存的 item DSL,重取新色。
+         *
+         * 值未变化的 key 会被过滤,不触发任何通知/持久化。
+         */
+        setColors(partial, options) {
+          if (!this.applyColors(partial))
+            return;
+          if (options?.persist ?? this.defaultPersist) {
+            void LocalStorageService_1.LocalStorageService.setItem(exports.THEME_PERSIST_KEY, JSON.stringify(this.colors)).catch(() => {
+            });
+          }
+        }
+        /** 当前全部语义色(拷贝)。 */
+        getColors() {
+          return { ...this.colors };
+        }
+        /** 单个语义色的实时值。`theme` 代理每次属性访问都走这里。 */
+        getColor(key) {
+          return this.colors[key];
+        }
+        /**
+         * 冷启动恢复持久化的主题色。App 入口 `await Theme.restore()`(或 fire-and-forget,
+         * 恢复完成时订阅者照常收到通知)。恢复不再次持久化,坏数据静默忽略。
+         */
+        async restore() {
+          let saved = null;
+          try {
+            saved = await LocalStorageService_1.LocalStorageService.getItem(exports.THEME_PERSIST_KEY);
+          } catch {
+            return;
+          }
+          if (!saved)
+            return;
+          try {
+            const parsed = JSON.parse(saved);
+            if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))
+              return;
+            this.applyColors(parsed);
+          } catch {
+          }
+        }
+        /** 订阅主题色变化,返回退订函数。listener 抛错不影响其他订阅者。 */
+        subscribe(listener) {
+          this.listeners.add(listener);
+          return () => {
+            this.listeners.delete(listener);
+          };
+        }
+        /** 合并色表并通知;无实际变化返回 false(不通知、不清列表缓存)。 */
+        applyColors(source) {
+          const changed = {};
+          for (const key of Object.keys(source)) {
+            const value = source[key];
+            if (typeof value !== "string" || this.colors[key] === value)
+              continue;
+            changed[key] = value;
+          }
+          if (Object.keys(changed).length === 0)
+            return false;
+          this.colors = { ...this.colors, ...changed };
+          for (const listener of [...this.listeners]) {
+            try {
+              listener(this.colors);
+            } catch (e) {
+              console.error("[Theme] listener error:", e);
+            }
+          }
+          (0, listRegistry_1.clearNonStatefulListCaches)();
+          return true;
+        }
+      };
+      exports.Theme = new ThemeImpl();
+      exports.theme = new Proxy({}, {
+        get: (_target, prop) => typeof prop === "string" ? exports.Theme.getColor(prop) : void 0,
+        has: (_target, prop) => typeof prop === "string" && exports.Theme.getColor(prop) !== void 0,
+        ownKeys: () => Reflect.ownKeys(exports.Theme.getColors()),
+        getOwnPropertyDescriptor: (_target, prop) => {
+          if (typeof prop !== "string")
+            return void 0;
+          const value = exports.Theme.getColor(prop);
+          if (value === void 0)
+            return void 0;
+          return { configurable: true, enumerable: true, value };
+        }
+      });
+    }
+  });
+
+  // ../../fuickjs_framework/fuickjs/dist/theme/ThemeBridge.js
+  var require_ThemeBridge = __commonJS({
+    "../../fuickjs_framework/fuickjs/dist/theme/ThemeBridge.js"(exports) {
+      "use strict";
+      var __importDefault = exports && exports.__importDefault || function(mod) {
+        return mod && mod.__esModule ? mod : { "default": mod };
+      };
+      Object.defineProperty(exports, "__esModule", { value: true });
+      exports.ThemeBridge = void 0;
+      var react_1 = __importDefault(require_react_production());
+      var Theme_1 = require_Theme();
+      var ThemeBridge = class extends react_1.default.Component {
+        constructor() {
+          super(...arguments);
+          this.unsubscribe = null;
+        }
+        componentDidMount() {
+          this.unsubscribe = Theme_1.Theme.subscribe(() => this.forceUpdate());
+        }
+        componentWillUnmount() {
+          if (this.unsubscribe) {
+            this.unsubscribe();
+            this.unsubscribe = null;
+          }
+        }
+        render() {
+          const child = this.props.children;
+          return react_1.default.isValidElement(child) ? react_1.default.cloneElement(child) : child;
+        }
+      };
+      exports.ThemeBridge = ThemeBridge;
+    }
+  });
+
   // ../../fuickjs_framework/fuickjs/dist/core/ListItemManager.js
   var require_ListItemManager = __commonJS({
     "../../fuickjs_framework/fuickjs/dist/core/ListItemManager.js"(exports) {
       "use strict";
+      var __importDefault = exports && exports.__importDefault || function(mod) {
+        return mod && mod.__esModule ? mod : { "default": mod };
+      };
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.ListItemManager = void 0;
+      var react_1 = __importDefault(require_react_production());
       var ItemContainer_1 = require_ItemContainer();
       var ErrorHandler_1 = require_ErrorHandler();
+      var ThemeBridge_1 = require_ThemeBridge();
       var log_1 = require_log();
       var ListItemManager = class {
         constructor(reconciler, handleRecoverableError) {
@@ -21638,9 +21828,21 @@ ${stack}`;
         getItemDSL(pageId, refId, index, itemBuilder, mainContainer) {
           const key = this.itemKey(pageId, refId, index);
           let entry = this.items.get(key);
-          const element = itemBuilder(index);
+          let element;
+          try {
+            element = itemBuilder(index);
+          } catch (e) {
+            console.error(`[ListItemManager] Error building item key=${key}:`, e);
+            ErrorHandler_1.ErrorHandler.notify(e, "render", { pageId, refId, index });
+            if (entry)
+              this.unmountEntry(key, entry);
+            mainContainer.clearItemSyntheticCallbacks(key);
+            return null;
+          }
+          element = react_1.default.createElement(ThemeBridge_1.ThemeBridge, null, element);
           if (!entry) {
             const container = new ItemContainer_1.ItemContainer(pageId, mainContainer);
+            const uncaught = { current: null };
             const root = this.reconciler.createContainer(
               container,
               1,
@@ -21649,19 +21851,24 @@ ${stack}`;
               false,
               null,
               "",
-              null,
+              (error, errorInfo) => {
+                uncaught.current = error;
+                ErrorHandler_1.ErrorHandler.notify(error, "render", errorInfo);
+              },
               // onUncaughtError
-              null,
-              // onCaughtError
+              () => {
+              },
+              // onCaughtError —— 上报由 ErrorBoundary.componentDidCatch 负责
               this.handleRecoverableError,
               // onRecoverableError
               () => {
               }
             );
-            entry = { container, root };
+            entry = { container, root, uncaught };
             this.items.set(key, entry);
             (0, log_1.logDebug)(`[ListItemManager] Created sub-root for key=${key}`);
           }
+          entry.uncaught.current = null;
           try {
             if (this.reconciler.flushSyncFromReconciler) {
               this.reconciler.flushSyncFromReconciler(() => {
@@ -21674,15 +21881,34 @@ ${stack}`;
             } else {
               this.reconciler.updateContainer(element, entry.root, null, null);
             }
+            if (entry.uncaught.current !== null) {
+              throw entry.uncaught.current;
+            }
             entry.container.markInitialRenderDone();
             const dsl = entry.container.toDsl();
             return dsl;
           } catch (e) {
             console.error(`[ListItemManager] Error rendering item key=${key}:`, e);
             ErrorHandler_1.ErrorHandler.notify(e, "render", { pageId, refId, index });
+            console.warn(`[ListItemManager] Dropping errored sub-root key=${key}`);
+            this.unmountEntry(key, entry);
             console.warn(`[ListItemManager] Falling back to elementToDsl for key=${key}`);
-            return mainContainer.elementToDslForItem(key, element);
+            try {
+              return mainContainer.elementToDslForItem(key, element);
+            } catch (fallbackError) {
+              console.error(`[ListItemManager] Fallback render failed for key=${key}:`, fallbackError);
+              return null;
+            }
           }
+        }
+        /** 卸载并移除一个 entry；卸载失败不影响移除。 */
+        unmountEntry(key, entry) {
+          try {
+            this.flushSyncUnmount(entry.root);
+          } catch (e) {
+            console.error(`[ListItemManager] Error disposing item key=${key}:`, e);
+          }
+          this.items.delete(key);
         }
         /**
          * 销毁指定列表项的 sub-root，触发 useEffect cleanup。
@@ -21695,39 +21921,60 @@ ${stack}`;
             return;
           }
           (0, log_1.logDebug)(`[ListItemManager] Disposing item key=${key}`);
-          try {
-            this.flushSyncUnmount(entry.root);
-          } catch (e) {
-            console.error(`[ListItemManager] Error disposing item key=${key}:`, e);
+          this.unmountEntry(key, entry);
+        }
+        /**
+         * 销毁某个列表（pageId + refId）的 sub-root。
+         *
+         * sub-root 以下标为 key，因此列表换了一批数据后，同一个 index 会复用上一批
+         * 数据留下的 Fiber 树和 useState —— 必须在数据身份变化时整体回收。
+         *
+         * [fromIndex] 用于列表截断：只回收下标 >= fromIndex 的项，保留仍然有效的
+         * 前缀部分。缺省 0 表示全部回收。
+         */
+        disposeItems(pageId, refId, fromIndex = 0) {
+          const count = this.disposeByPrefix(`${pageId}:${refId}:`, fromIndex);
+          if (count > 0) {
+            (0, log_1.logDebug)(`[ListItemManager] Disposed ${count} items for ${pageId}:${refId} from=${fromIndex}`);
           }
-          this.items.delete(key);
         }
         /**
          * 销毁指定页面所有列表项的 sub-root。
          * 在页面 destroy 时调用。
          */
         disposePageItems(pageId) {
-          const prefix = `${pageId}:`;
+          const count = this.disposeByPrefix(`${pageId}:`);
+          if (count > 0) {
+            (0, log_1.logDebug)(`[ListItemManager] Disposing ${count} items for pageId=${pageId}`);
+          }
+        }
+        /**
+         * 按 key 前缀批量卸载 sub-root，返回回收数量。
+         *
+         * [minIndex] > 0 时只回收 key 尾部下标 >= minIndex 的项；调用方需保证 prefix
+         * 之后剩下的正好是下标（即 `pageId:refId:` 形式），否则不要传该参数。
+         */
+        disposeByPrefix(prefix, minIndex = 0) {
           const keysToDispose = [];
           for (const key of this.items.keys()) {
-            if (key.startsWith(prefix)) {
-              keysToDispose.push(key);
+            if (!key.startsWith(prefix))
+              continue;
+            if (minIndex > 0) {
+              const index = Number(key.slice(prefix.length));
+              if (!Number.isFinite(index) || index < minIndex)
+                continue;
             }
+            keysToDispose.push(key);
           }
-          if (keysToDispose.length > 0) {
-            (0, log_1.logDebug)(`[ListItemManager] Disposing ${keysToDispose.length} items for pageId=${pageId}`);
-            for (const key of keysToDispose) {
-              const entry = this.items.get(key);
-              if (entry) {
-                try {
-                  this.flushSyncUnmount(entry.root);
-                } catch (e) {
-                  console.error(`[ListItemManager] Error disposing item key=${key}:`, e);
-                }
-              }
+          for (const key of keysToDispose) {
+            const entry = this.items.get(key);
+            if (entry) {
+              this.unmountEntry(key, entry);
+            } else {
               this.items.delete(key);
             }
           }
+          return keysToDispose.length;
         }
         /**
          * 获取当前活跃的 sub-root 数量（调试用）。
@@ -21756,9 +22003,44 @@ ${stack}`;
       var ErrorHandler_1 = require_ErrorHandler();
       var ListItemManager_1 = require_ListItemManager();
       var log_1 = require_log();
+      var MAX_ITEM_DSL_RANGE = 200;
       var containers = {};
       var roots = {};
       var destroyingPages = /* @__PURE__ */ new Set();
+      var eventPathCache = /* @__PURE__ */ new Map();
+      function parseEventPath(eventKey) {
+        const cached = eventPathCache.get(eventKey);
+        if (cached !== void 0)
+          return cached;
+        const segments = [];
+        let offset = 0;
+        const tokenPattern = /(?:^|\.)([^.[\]]+)|\[(\d+)\]/g;
+        for (const match of eventKey.matchAll(tokenPattern)) {
+          if (match.index !== offset) {
+            eventPathCache.set(eventKey, null);
+            return null;
+          }
+          segments.push(match[1] !== void 0 ? match[1] : Number(match[2]));
+          offset = match.index + match[0].length;
+        }
+        const result = offset === eventKey.length && segments.length > 0 ? segments : null;
+        eventPathCache.set(eventKey, result);
+        return result;
+      }
+      function resolvePropPath(props, eventKey) {
+        const path = parseEventPath(eventKey);
+        if (!path)
+          return void 0;
+        let current = props;
+        for (const segment of path) {
+          if (current === null || typeof current !== "object")
+            return void 0;
+          if (!Object.prototype.hasOwnProperty.call(current, segment))
+            return void 0;
+          current = current[segment];
+        }
+        return current;
+      }
       function dispatchEvent(eventObj, payload) {
         try {
           const evt = eventObj;
@@ -21767,7 +22049,8 @@ ${stack}`;
           const eventKey = evt?.eventKey;
           const container = containers[pageId];
           if (container) {
-            const fn = container.getCallback(nodeId, eventKey);
+            const node = container.findEventNode(nodeId);
+            const fn = node ? resolvePropPath(node.props, eventKey) : container.getCallback(nodeId, eventKey);
             if (typeof fn === "function") {
               fn(payload);
             } else {
@@ -21788,6 +22071,11 @@ ${stack}`;
         const handleRecoverableError = (error, errorInfo) => {
           ErrorHandler_1.ErrorHandler.notify(error, "render", errorInfo);
         };
+        const handleUncaughtError = (error, errorInfo) => {
+          ErrorHandler_1.ErrorHandler.notify(error, "render", errorInfo);
+        };
+        const handleCaughtError = () => {
+        };
         const listItemManager = new ListItemManager_1.ListItemManager(reconciler, handleRecoverableError);
         function ensureRoot(pageId) {
           if (roots[pageId])
@@ -21797,7 +22085,7 @@ ${stack}`;
             container = new PageContainer_1.PageContainer(pageId);
             containers[pageId] = container;
           }
-          const root = reconciler.createContainer(container, 1, null, false, null, "", null, null, handleRecoverableError, () => {
+          const root = reconciler.createContainer(container, 1, null, false, null, "", handleUncaughtError, handleCaughtError, handleRecoverableError, () => {
           });
           roots[pageId] = root;
           return root;
@@ -21816,6 +22104,39 @@ ${stack}`;
           }
         }
         const renderedPages = /* @__PURE__ */ new Set();
+        function resolveItemSource(pageId, refId) {
+          if (destroyingPages.has(pageId)) {
+            console.warn(`[Renderer] item DSL request ignored: pageId=${pageId} is destroying.`);
+            return null;
+          }
+          const container = containers[pageId];
+          if (!container)
+            return null;
+          const node = container.getNodeByRefId(refId);
+          if (!node)
+            return null;
+          const props = node.props;
+          const itemBuilder = props?.itemBuilder;
+          if (typeof itemBuilder !== "function")
+            return null;
+          return {
+            container,
+            itemBuilder,
+            // 有状态列表走 reconciler sub-root，列表项拥有完整 React 生命周期
+            stateful: props?.stateful === true
+          };
+        }
+        function buildItemDsl(pageId, refId, index, src) {
+          if (src.stateful) {
+            return listItemManager.getItemDSL(pageId, refId, index, src.itemBuilder, src.container);
+          }
+          try {
+            return src.container.elementToDslForItem(`${pageId}:${refId}:${index}`, src.itemBuilder(index));
+          } catch (e) {
+            console.error(`[Renderer] Error in stateless getItemDSL for refId ${refId} at index ${index}:`, e);
+            return null;
+          }
+        }
         return {
           update(element, pageId) {
             if (destroyingPages.has(pageId)) {
@@ -21828,7 +22149,6 @@ ${stack}`;
             let retryCount = 0;
             const maxRetries = 100;
             const performUpdate = () => {
-              const updateStart = Date.now();
               try {
                 if (isFirstRender) {
                   if (reconciler.flushSyncFromReconciler) {
@@ -21846,7 +22166,6 @@ ${stack}`;
                 } else {
                   reconciler.updateContainer(element, root, null, null);
                 }
-                const updateEnd = Date.now();
                 retryCount = 0;
               } catch (e) {
                 const msg = e.message || String(e);
@@ -21926,35 +22245,34 @@ ${stack}`;
           },
           dispatchEvent,
           getItemDSL(pageId, refId, index) {
-            if (destroyingPages.has(pageId)) {
-              console.warn(`[Renderer] getItemDSL() ignored: pageId=${pageId} is destroying.`);
+            const src = resolveItemSource(pageId, refId);
+            if (!src)
               return null;
+            return buildItemDsl(pageId, refId, index, src);
+          },
+          getItemDSLRange(pageId, refId, start, end) {
+            const src = resolveItemSource(pageId, refId);
+            if (!src)
+              return [];
+            const from = Math.max(0, Math.floor(start));
+            const to = Math.min(Math.floor(end), from + MAX_ITEM_DSL_RANGE);
+            const entries = [];
+            for (let index = from; index < to; index++) {
+              const dsl = buildItemDsl(pageId, refId, index, src);
+              if (dsl != null)
+                entries.push({ index, dsl });
             }
-            const container = containers[pageId];
-            if (!container)
-              return null;
-            const node = container.getNodeByRefId(refId);
-            if (!node)
-              return null;
-            const itemBuilder = node.props?.itemBuilder;
-            if (typeof itemBuilder !== "function")
-              return null;
-            const stateful = node.props?.stateful === true;
-            if (stateful) {
-              return listItemManager.getItemDSL(pageId, refId, index, itemBuilder, container);
-            } else {
-              try {
-                const element = itemBuilder(index);
-                return container.elementToDslForItem(`${pageId}:${refId}:${index}`, element);
-              } catch (e) {
-                console.error(`[Renderer] Error in stateless getItemDSL for refId ${refId} at index ${index}:`, e);
-                return null;
-              }
-            }
+            (0, log_1.perfLog)(`[Renderer] getItemDSLRange page=${pageId} refId=${refId} [${from},${to}) \u2192 ${entries.length} items`);
+            return entries;
           },
           disposeItem(pageId, refId, index) {
             listItemManager.disposeItem(pageId, refId, index);
             containers[pageId]?.clearItemSyntheticCallbacks(`${pageId}:${refId}:${index}`);
+          },
+          disposeItems(pageId, refId, fromIndex = 0) {
+            const from = Math.max(0, Math.floor(fromIndex));
+            listItemManager.disposeItems(pageId, refId, from);
+            containers[pageId]?.clearItemSyntheticCallbacksByPrefix(`${pageId}:${refId}:`, from);
           },
           elementToDsl(pageId, element) {
             let container = containers[pageId];
@@ -22024,13 +22342,13 @@ ${stack}`;
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.Container = void 0;
       var react_1 = __importDefault(require_react_production());
-      var Container7 = class extends react_1.default.Component {
+      var Container2 = class extends react_1.default.Component {
         render() {
           return react_1.default.createElement("Container", { ...this.props });
         }
       };
-      exports.Container = Container7;
-      exports.default = Container7;
+      exports.Container = Container2;
+      exports.default = Container2;
     }
   });
 
@@ -22044,13 +22362,13 @@ ${stack}`;
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.Text = void 0;
       var react_1 = __importDefault(require_react_production());
-      var Text5 = class extends react_1.default.Component {
+      var Text2 = class extends react_1.default.Component {
         render() {
           return react_1.default.createElement("Text", { ...this.props, isBoundary: false });
         }
       };
-      exports.Text = Text5;
-      exports.default = Text5;
+      exports.Text = Text2;
+      exports.default = Text2;
     }
   });
 
@@ -22366,10 +22684,15 @@ ${stack}`;
       var ErrorBoundary = class extends react_1.default.Component {
         constructor(props) {
           super(props);
-          this.state = { hasError: false, error: null };
+          this.state = { hasError: false, error: null, resetKey: props.resetKey };
         }
         static getDerivedStateFromError(error) {
           return { hasError: true, error };
+        }
+        static getDerivedStateFromProps(props, state) {
+          if (props.resetKey === state.resetKey)
+            return null;
+          return { hasError: false, error: null, resetKey: props.resetKey };
         }
         componentDidCatch(error, errorInfo) {
           console.error("[ErrorBoundary] Caught error:", error, errorInfo);
@@ -22550,7 +22873,9 @@ ${stack}`;
       exports.render = render;
       exports.destroy = destroy;
       exports.getItemDSL = getItemDSL;
+      exports.getItemDSLRange = getItemDSLRange;
       exports.disposeItem = disposeItem;
+      exports.disposeItems = disposeItems;
       exports.elementToDsl = elementToDsl;
       exports.notifyLifecycle = notifyLifecycle;
       exports.getContainer = getContainer;
@@ -22560,6 +22885,7 @@ ${stack}`;
       var router_1 = require_router();
       var PageContext_1 = require_PageContext();
       var ErrorBoundary_1 = require_ErrorBoundary();
+      var ThemeBridge_1 = require_ThemeBridge();
       var LifecycleService_1 = require_LifecycleService();
       var perf_timing_1 = require_perf_timing();
       var log_1 = require_log();
@@ -22571,6 +22897,7 @@ ${stack}`;
         r.notifyLifecycle(pageId, type);
       });
       var renderState = {};
+      var renderGeneration = {};
       function setGlobalErrorFallback(fallback) {
         globalErrorFallback = fallback;
       }
@@ -22641,7 +22968,23 @@ ${stack}`;
       }
       function wrapWithProviders(pageId, app) {
         const fallbackUI = globalErrorFallback || defaultErrorFallback;
-        return react_1.default.createElement(PageContext_1.PageContext.Provider, { value: { pageId } }, react_1.default.createElement(ErrorBoundary_1.ErrorBoundary, { fallback: fallbackUI }, app));
+        const generation = (renderGeneration[pageId] ?? 0) + 1;
+        renderGeneration[pageId] = generation;
+        return react_1.default.createElement(
+          PageContext_1.PageContext.Provider,
+          { value: { pageId } },
+          // 同一 pageId 再次 render 代表一轮明确的页面重试/替换，用 resetKey 清掉上一轮
+          // 的 hasError，否则页面会永久停在 fallback。注意不能改 React key —— 那会把
+          // 没出错的页面也整棵重新挂载，hooks state 全丢。
+          react_1.default.createElement(
+            ErrorBoundary_1.ErrorBoundary,
+            { resetKey: generation, fallback: fallbackUI },
+            // ThemeBridge：主题色变化时整页重渲染（cloneElement 造新 element 引用防
+            // bailout），业务在 render 里读的 theme.xxx 重新求值出新色值。放
+            // ErrorBoundary 内部，主题驱动的业务渲染错误仍被兜底捕获。
+            react_1.default.createElement(ThemeBridge_1.ThemeBridge, null, app)
+          )
+        );
       }
       async function doRenderAsync(pageId, path, params, token) {
         (0, perf_timing_1.markStart)(pageId);
@@ -22732,6 +23075,7 @@ ${stack}`;
       function destroy(pageId) {
         const r = ensureRenderer();
         delete renderState[pageId];
+        delete renderGeneration[pageId];
         Router2.clearLocation(pageId);
         LifecycleService_1.LifecycleService._onPageLifecycle(pageId, "invisible");
         r.destroy(pageId);
@@ -22740,9 +23084,17 @@ ${stack}`;
         const r = ensureRenderer();
         return r.getItemDSL(pageId, refId, index);
       }
+      function getItemDSLRange(pageId, refId, start, end) {
+        const r = ensureRenderer();
+        return r.getItemDSLRange(pageId, refId, start, end);
+      }
       function disposeItem(pageId, refId, index) {
         const r = ensureRenderer();
         r.disposeItem(pageId, refId, index);
+      }
+      function disposeItems(pageId, refId, fromIndex = 0) {
+        const r = ensureRenderer();
+        r.disposeItems(pageId, refId, fromIndex);
       }
       function elementToDsl(pageId, element) {
         const r = ensureRenderer();
@@ -22781,11 +23133,16 @@ ${stack}`;
         for (var p in m) if (p !== "default" && !Object.prototype.hasOwnProperty.call(exports2, p)) __createBinding(exports2, m, p);
       };
       Object.defineProperty(exports, "__esModule", { value: true });
+      exports.resolveBundleAssetPath = void 0;
       __exportStar(require_renderer(), exports);
       __exportStar(require_page_render(), exports);
       __exportStar(require_PageContext(), exports);
       __exportStar(require_ErrorBoundary(), exports);
       __exportStar(require_ErrorHandler(), exports);
+      var node_1 = require_node();
+      Object.defineProperty(exports, "resolveBundleAssetPath", { enumerable: true, get: function() {
+        return node_1.resolveBundleAssetPath;
+      } });
     }
   });
 
@@ -22865,11 +23222,38 @@ ${stack}`;
       var react_1 = __importDefault(require_react_production());
       var BaseWidget_1 = require_BaseWidget();
       var page_render_1 = require_page_render();
+      var listRegistry_1 = require_listRegistry();
       var ScrollableBaseWidget = class extends BaseWidget_1.BaseWidget {
+        constructor() {
+          super(...arguments);
+          this.unregisterThemeList = null;
+        }
         // 每条 item 的合成回调 key,与 ListItemManager.itemKey 保持一致,
         // 便于 elementToDslForItem 在重渲染前按 (pageId, refId, index) 回收旧回调。
         itemCallbackKey(index) {
           return `${this.pageId}:${this.scopedRefId}:${index}`;
+        }
+        /**
+         * 登记到主题色列表注册表:主题色变化时,非 stateful 列表收到 clearItemCache
+         * 命令丢弃 Flutter 缓存的 item DSL,缓存 miss 重取时 itemBuilder 重跑出新色。
+         * stateful 列表项由 ThemeBridge 自重渲染 + patchOps 原地更新,登记后清理时跳过。
+         * PageView / CustomScrollView 无 itemBuilder DSL 路径,不经过本基类注册。
+         */
+        componentDidMount() {
+          const props = this.props;
+          if (typeof props.itemBuilder === "function") {
+            this.unregisterThemeList = (0, listRegistry_1.registerThemeAwareList)({
+              pageId: this.pageId,
+              refId: this.scopedRefId,
+              stateful: props.stateful === true
+            });
+          }
+        }
+        componentWillUnmount() {
+          if (this.unregisterThemeList) {
+            this.unregisterThemeList();
+            this.unregisterThemeList = null;
+          }
         }
         updateItem(index, dsl) {
           let finalDsl = dsl;
@@ -22908,13 +23292,13 @@ ${stack}`;
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.Column = void 0;
       var react_1 = __importDefault(require_react_production());
-      var Column3 = class extends react_1.default.Component {
+      var Column = class extends react_1.default.Component {
         render() {
           return react_1.default.createElement("Column", { ...this.props });
         }
       };
-      exports.Column = Column3;
-      exports.default = Column3;
+      exports.Column = Column;
+      exports.default = Column;
     }
   });
 
@@ -23123,9 +23507,18 @@ ${stack}`;
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.Image = void 0;
       var react_1 = __importDefault(require_react_production());
+      var node_1 = require_node();
+      var IMAGE_ASSET_KEYS = ["src", "url", "errorSrc", "errorUrl"];
       var Image = class extends react_1.default.Component {
         render() {
-          return react_1.default.createElement("Image", { ...this.props, isBoundary: false });
+          const hostProps = { ...this.props, isBoundary: false };
+          for (const key of IMAGE_ASSET_KEYS) {
+            const value = hostProps[key];
+            if (value !== void 0) {
+              hostProps[key] = (0, node_1.resolveBundleAssetPath)(value);
+            }
+          }
+          return react_1.default.createElement("Image", hostProps);
         }
       };
       exports.Image = Image;
@@ -23143,13 +23536,13 @@ ${stack}`;
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.SizedBox = void 0;
       var react_1 = __importDefault(require_react_production());
-      var SizedBox4 = class extends react_1.default.Component {
+      var SizedBox = class extends react_1.default.Component {
         render() {
           return react_1.default.createElement("SizedBox", { ...this.props });
         }
       };
-      exports.SizedBox = SizedBox4;
-      exports.default = SizedBox4;
+      exports.SizedBox = SizedBox;
+      exports.default = SizedBox;
     }
   });
 
@@ -23242,13 +23635,13 @@ ${stack}`;
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.GestureDetector = void 0;
       var react_1 = __importDefault(require_react_production());
-      var GestureDetector5 = class extends react_1.default.Component {
+      var GestureDetector = class extends react_1.default.Component {
         render() {
           return react_1.default.createElement("GestureDetector", { ...this.props });
         }
       };
-      exports.GestureDetector = GestureDetector5;
-      exports.default = GestureDetector5;
+      exports.GestureDetector = GestureDetector;
+      exports.default = GestureDetector;
     }
   });
 
@@ -23557,7 +23950,9 @@ ${stack}`;
           render: PageRender.render,
           destroy: PageRender.destroy,
           getItemDSL: PageRender.getItemDSL,
+          getItemDSLRange: PageRender.getItemDSLRange,
           disposeItem: PageRender.disposeItem,
+          disposeItems: PageRender.disposeItems,
           notifyLifecycle: PageRender.notifyLifecycle,
           dispatchEvent: (eventObj, payload) => {
             const r = PageRender.ensureRenderer();
@@ -23946,14 +24341,11 @@ ${stack}`;
         (0, react_1.useEffect)(() => {
           const container = PageRender.getContainer(pageId);
           if (container) {
-            if (config.incrementalMode !== void 0) {
-              container.setIncrementalMode(config.incrementalMode);
-            }
             if (config.dslCacheEnabled !== void 0) {
               container.setDslCacheEnabled(config.dslCacheEnabled);
             }
           }
-        }, [pageId, config.incrementalMode, config.dslCacheEnabled]);
+        }, [pageId, config.dslCacheEnabled]);
       }
       function useRouteTransitionComplete(callback) {
         const { pageId } = (0, react_1.useContext)(PageContext_1.PageContext);
@@ -24218,13 +24610,13 @@ ${stack}`;
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.Stack = void 0;
       var react_1 = __importDefault(require_react_production());
-      var Stack4 = class extends react_1.default.Component {
+      var Stack = class extends react_1.default.Component {
         render() {
           return react_1.default.createElement("Stack", { ...this.props });
         }
       };
-      exports.Stack = Stack4;
-      exports.default = Stack4;
+      exports.Stack = Stack;
+      exports.default = Stack;
     }
   });
 
@@ -24238,13 +24630,13 @@ ${stack}`;
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.Positioned = void 0;
       var react_1 = __importDefault(require_react_production());
-      var Positioned4 = class extends react_1.default.Component {
+      var Positioned = class extends react_1.default.Component {
         render() {
           return react_1.default.createElement("Positioned", { ...this.props, isBoundary: false });
         }
       };
-      exports.Positioned = Positioned4;
-      exports.default = Positioned4;
+      exports.Positioned = Positioned;
+      exports.default = Positioned;
     }
   });
 
@@ -24320,13 +24712,13 @@ ${stack}`;
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.SafeArea = void 0;
       var react_1 = __importDefault(require_react_production());
-      var SafeArea = class extends react_1.default.Component {
+      var SafeArea2 = class extends react_1.default.Component {
         render() {
           return react_1.default.createElement("SafeArea", { ...this.props, isBoundary: false });
         }
       };
-      exports.SafeArea = SafeArea;
-      exports.default = SafeArea;
+      exports.SafeArea = SafeArea2;
+      exports.default = SafeArea2;
     }
   });
 
@@ -24350,6 +24742,46 @@ ${stack}`;
     }
   });
 
+  // ../../fuickjs_framework/fuickjs/dist/widgets/withNamedSlots.js
+  var require_withNamedSlots = __commonJS({
+    "../../fuickjs_framework/fuickjs/dist/widgets/withNamedSlots.js"(exports) {
+      "use strict";
+      var __importDefault = exports && exports.__importDefault || function(mod) {
+        return mod && mod.__esModule ? mod : { "default": mod };
+      };
+      Object.defineProperty(exports, "__esModule", { value: true });
+      exports.withNamedSlots = withNamedSlots;
+      var react_1 = __importDefault(require_react_production());
+      var FlutterProps_1 = require_FlutterProps();
+      var SKIP_KEYS = /* @__PURE__ */ new Set(["children", "key", "ref"]);
+      function isElementArray(value) {
+        return Array.isArray(value) && value.length > 0 && value.every((item) => react_1.default.isValidElement(item));
+      }
+      function withNamedSlots(type, props, children) {
+        const hostProps = {};
+        const slotChildren = [];
+        for (const [key, value] of Object.entries(props)) {
+          if (SKIP_KEYS.has(key))
+            continue;
+          if (value === void 0 || value === null)
+            continue;
+          if (react_1.default.isValidElement(value)) {
+            slotChildren.push(react_1.default.createElement(FlutterProps_1.FlutterProps, { key, propsKey: key }, value));
+            continue;
+          }
+          if (isElementArray(value)) {
+            value.forEach((item, index) => {
+              slotChildren.push(react_1.default.createElement(FlutterProps_1.FlutterProps, { key: `${key}-${index}`, propsKey: key }, item));
+            });
+            continue;
+          }
+          hostProps[key] = value;
+        }
+        return react_1.default.createElement(type, hostProps, ...slotChildren, children);
+      }
+    }
+  });
+
   // ../../fuickjs_framework/fuickjs/dist/widgets/Scaffold.js
   var require_Scaffold = __commonJS({
     "../../fuickjs_framework/fuickjs/dist/widgets/Scaffold.js"(exports) {
@@ -24360,14 +24792,11 @@ ${stack}`;
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.Scaffold = void 0;
       var react_1 = __importDefault(require_react_production());
-      var FlutterProps_1 = require_FlutterProps();
+      var withNamedSlots_1 = require_withNamedSlots();
       var Scaffold2 = class extends react_1.default.Component {
         render() {
-          const { appBar, floatingActionButton, drawer, endDrawer, bottomNavigationBar, bottomSheet, children, ...otherProps } = this.props;
-          return react_1.default.createElement("Scaffold", {
-            isBoundary: true,
-            ...otherProps
-          }, appBar && react_1.default.createElement(FlutterProps_1.FlutterProps, { propsKey: "appBar" }, appBar), floatingActionButton && react_1.default.createElement(FlutterProps_1.FlutterProps, { propsKey: "floatingActionButton" }, floatingActionButton), drawer && react_1.default.createElement(FlutterProps_1.FlutterProps, { propsKey: "drawer" }, drawer), endDrawer && react_1.default.createElement(FlutterProps_1.FlutterProps, { propsKey: "endDrawer" }, endDrawer), bottomNavigationBar && react_1.default.createElement(FlutterProps_1.FlutterProps, { propsKey: "bottomNavigationBar" }, bottomNavigationBar), bottomSheet && react_1.default.createElement(FlutterProps_1.FlutterProps, { propsKey: "bottomSheet" }, bottomSheet), children);
+          const { body, children, ...otherProps } = this.props;
+          return (0, withNamedSlots_1.withNamedSlots)("Scaffold", { isBoundary: true, ...otherProps, body }, body ? void 0 : children);
         }
       };
       exports.Scaffold = Scaffold2;
@@ -24385,11 +24814,11 @@ ${stack}`;
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.AppBar = void 0;
       var react_1 = __importDefault(require_react_production());
-      var FlutterProps_1 = require_FlutterProps();
+      var withNamedSlots_1 = require_withNamedSlots();
       var AppBar = class extends react_1.default.Component {
         render() {
-          const { title, leading, actions, flexibleSpace, bottom, children, ...otherProps } = this.props;
-          return react_1.default.createElement("AppBar", { ...otherProps, isBoundary: true }, title && react_1.default.createElement(FlutterProps_1.FlutterProps, { propsKey: "title" }, title), leading && react_1.default.createElement(FlutterProps_1.FlutterProps, { propsKey: "leading" }, leading), actions && actions.map((action, index) => react_1.default.createElement(FlutterProps_1.FlutterProps, { key: `action-${index}`, propsKey: "actions" }, action)), flexibleSpace && react_1.default.createElement(FlutterProps_1.FlutterProps, { propsKey: "flexibleSpace" }, flexibleSpace), bottom && react_1.default.createElement(FlutterProps_1.FlutterProps, { propsKey: "bottom" }, bottom), children);
+          const { children, ...otherProps } = this.props;
+          return (0, withNamedSlots_1.withNamedSlots)("AppBar", { ...otherProps, isBoundary: true }, children);
         }
       };
       exports.AppBar = AppBar;
@@ -24488,11 +24917,11 @@ ${stack}`;
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.ListTile = void 0;
       var react_1 = __importDefault(require_react_production());
-      var FlutterProps_1 = require_FlutterProps();
+      var withNamedSlots_1 = require_withNamedSlots();
       var ListTile = class extends react_1.default.Component {
         render() {
-          const { leading, title, subtitle, trailing, children, ...otherProps } = this.props;
-          return react_1.default.createElement("ListTile", { ...otherProps }, leading && react_1.default.createElement(FlutterProps_1.FlutterProps, { propsKey: "leading" }, leading), title && react_1.default.createElement(FlutterProps_1.FlutterProps, { propsKey: "title" }, title), subtitle && react_1.default.createElement(FlutterProps_1.FlutterProps, { propsKey: "subtitle" }, subtitle), trailing && react_1.default.createElement(FlutterProps_1.FlutterProps, { propsKey: "trailing" }, trailing), children);
+          const { children, ...otherProps } = this.props;
+          return (0, withNamedSlots_1.withNamedSlots)("ListTile", otherProps, children);
         }
       };
       exports.ListTile = ListTile;
@@ -24510,18 +24939,17 @@ ${stack}`;
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.BottomNavigationBar = exports.BottomNavigationBarItem = void 0;
       var react_1 = __importDefault(require_react_production());
-      var FlutterProps_1 = require_FlutterProps();
+      var withNamedSlots_1 = require_withNamedSlots();
       var BottomNavigationBarItem = class extends react_1.default.Component {
         render() {
-          const { icon, activeIcon, ...otherProps } = this.props;
-          return react_1.default.createElement("BottomNavigationBarItem", { ...otherProps }, icon && react_1.default.createElement(FlutterProps_1.FlutterProps, { propsKey: "icon" }, icon), activeIcon && react_1.default.createElement(FlutterProps_1.FlutterProps, { propsKey: "activeIcon" }, activeIcon));
+          return (0, withNamedSlots_1.withNamedSlots)("BottomNavigationBarItem", this.props);
         }
       };
       exports.BottomNavigationBarItem = BottomNavigationBarItem;
       var BottomNavigationBar = class extends react_1.default.Component {
         render() {
-          const { items, children, ...otherProps } = this.props;
-          return react_1.default.createElement("BottomNavigationBar", { ...otherProps }, items && items.map((item, index) => react_1.default.createElement(FlutterProps_1.FlutterProps, { key: `item-${index}`, propsKey: "items" }, item)), children);
+          const { children, ...otherProps } = this.props;
+          return (0, withNamedSlots_1.withNamedSlots)("BottomNavigationBar", otherProps, children);
         }
       };
       exports.BottomNavigationBar = BottomNavigationBar;
@@ -24636,21 +25064,14 @@ ${stack}`;
   var require_SliverAppBar = __commonJS({
     "../../fuickjs_framework/fuickjs/dist/widgets/SliverAppBar.js"(exports) {
       "use strict";
-      var __importDefault = exports && exports.__importDefault || function(mod) {
-        return mod && mod.__esModule ? mod : { "default": mod };
-      };
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.SliverAppBar = void 0;
-      var react_1 = __importDefault(require_react_production());
       var BaseWidget_1 = require_BaseWidget();
-      var FlutterProps_1 = require_FlutterProps();
+      var withNamedSlots_1 = require_withNamedSlots();
       var SliverAppBar = class extends BaseWidget_1.BaseWidget {
         render() {
-          const { children, title, leading, actions, bottom, ...rest } = this.props;
-          return react_1.default.createElement("SliverAppBar", {
-            ...rest,
-            isBoundary: true
-          }, title && react_1.default.createElement(FlutterProps_1.FlutterProps, { propsKey: "title" }, title), leading && react_1.default.createElement(FlutterProps_1.FlutterProps, { propsKey: "leading" }, leading), actions && actions.map((action, index) => react_1.default.createElement(FlutterProps_1.FlutterProps, { key: `action-${index}`, propsKey: "actions" }, action)), bottom && react_1.default.createElement(FlutterProps_1.FlutterProps, { propsKey: "bottom" }, bottom), children);
+          const { children, ...rest } = this.props;
+          return (0, withNamedSlots_1.withNamedSlots)("SliverAppBar", { ...rest, isBoundary: true }, children);
         }
       };
       exports.SliverAppBar = SliverAppBar;
@@ -24692,11 +25113,10 @@ ${stack}`;
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.Tab = exports.DefaultTabController = exports.TabBarView = exports.TabBar = void 0;
       var react_1 = __importDefault(require_react_production());
-      var FlutterProps_1 = require_FlutterProps();
+      var withNamedSlots_1 = require_withNamedSlots();
       var TabBar = class extends react_1.default.Component {
         render() {
-          const { tabs, ...otherProps } = this.props;
-          return react_1.default.createElement("TabBar", { ...otherProps, isBoundary: false }, tabs && tabs.map((tab, index) => react_1.default.createElement(FlutterProps_1.FlutterProps, { key: index, propsKey: "tabs" }, tab)));
+          return (0, withNamedSlots_1.withNamedSlots)("TabBar", { ...this.props, isBoundary: false });
         }
       };
       exports.TabBar = TabBar;
@@ -24714,7 +25134,7 @@ ${stack}`;
       exports.DefaultTabController = DefaultTabController;
       var Tab = class extends react_1.default.Component {
         render() {
-          return react_1.default.createElement("Tab", { ...this.props, isBoundary: false });
+          return (0, withNamedSlots_1.withNamedSlots)("Tab", { ...this.props, isBoundary: false });
         }
       };
       exports.Tab = Tab;
@@ -25013,11 +25433,10 @@ ${stack}`;
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.AlertDialog = void 0;
       var react_1 = __importDefault(require_react_production());
-      var FlutterProps_1 = require_FlutterProps();
+      var withNamedSlots_1 = require_withNamedSlots();
       var AlertDialog = class extends react_1.default.Component {
         render() {
-          const { title, content, actions, ...otherProps } = this.props;
-          return react_1.default.createElement("AlertDialog", { ...otherProps }, title && react_1.default.createElement(FlutterProps_1.FlutterProps, { propsKey: "title" }, title), content && react_1.default.createElement(FlutterProps_1.FlutterProps, { propsKey: "content" }, content), actions && react_1.default.createElement(FlutterProps_1.FlutterProps, { propsKey: "actions" }, actions));
+          return (0, withNamedSlots_1.withNamedSlots)("AlertDialog", this.props);
         }
       };
       exports.AlertDialog = AlertDialog;
@@ -25177,9 +25596,11 @@ ${stack}`;
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.Visibility = void 0;
       var react_1 = __importDefault(require_react_production());
+      var withNamedSlots_1 = require_withNamedSlots();
       var Visibility = class extends react_1.default.Component {
         render() {
-          return react_1.default.createElement("Visibility", { ...this.props });
+          const { replacement, children, ...otherProps } = this.props;
+          return (0, withNamedSlots_1.withNamedSlots)("Visibility", { ...otherProps, replacement }, children);
         }
       };
       exports.Visibility = Visibility;
@@ -25268,6 +25689,15 @@ ${stack}`;
         rotate(radians) {
           this.commands.push({ type: "rotate", radians });
         }
+        clipRect(rect, options) {
+          this.commands.push({ type: "clipRect", rect, ...options });
+        }
+        clipRRect(rrect, options) {
+          this.commands.push({ type: "clipRRect", rrect, ...options });
+        }
+        clipPath(path, options) {
+          this.commands.push({ type: "clipPath", path: path.serialize(), ...options });
+        }
         drawLine(p1, p2, paint) {
           this.commands.push({ type: "drawLine", p1, p2, paint });
         }
@@ -25288,6 +25718,20 @@ ${stack}`;
         }
         drawPath(path, paint) {
           this.commands.push({ type: "drawPath", path: path.serialize(), paint });
+        }
+        /**
+         * 绘制文本。文字样式与 Text 组件对齐；布局宽度默认整个绘制区域。
+         * 注意：文本在 Flutter 端按段落一次性布局，`offset` 为段落左上角。
+         */
+        drawText(text, offset, style) {
+          this.commands.push({ type: "drawText", text, offset, style });
+        }
+        /**
+         * 绘制位图。`src` 支持网络 / asset / base64 / 本地文件（栅格图）；SVG 不支持。
+         * 位图异步解析，加载完成后自动重绘；未就绪时该命令跳过。
+         */
+        drawImage(src, rect, options) {
+          this.commands.push({ type: "drawImage", src, rect, ...options });
         }
         serialize() {
           return this.commands;
@@ -25474,13 +25918,13 @@ ${stack}`;
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.LinearProgressIndicator = void 0;
       var react_1 = __importDefault(require_react_production());
-      var LinearProgressIndicator2 = class extends react_1.default.Component {
+      var LinearProgressIndicator = class extends react_1.default.Component {
         render() {
           return react_1.default.createElement("LinearProgressIndicator", { ...this.props, isBoundary: false });
         }
       };
-      exports.LinearProgressIndicator = LinearProgressIndicator2;
-      exports.default = LinearProgressIndicator2;
+      exports.LinearProgressIndicator = LinearProgressIndicator;
+      exports.default = LinearProgressIndicator;
     }
   });
 
@@ -25664,9 +26108,10 @@ ${stack}`;
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.AnimatedCrossFade = void 0;
       var react_1 = __importDefault(require_react_production());
+      var withNamedSlots_1 = require_withNamedSlots();
       var AnimatedCrossFade = class extends react_1.default.Component {
         render() {
-          return react_1.default.createElement("AnimatedCrossFade", { ...this.props });
+          return (0, withNamedSlots_1.withNamedSlots)("AnimatedCrossFade", this.props);
         }
       };
       exports.AnimatedCrossFade = AnimatedCrossFade;
@@ -25684,9 +26129,11 @@ ${stack}`;
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.NestedScrollView = void 0;
       var react_1 = __importDefault(require_react_production());
+      var withNamedSlots_1 = require_withNamedSlots();
       var NestedScrollView = class extends react_1.default.Component {
         render() {
-          return react_1.default.createElement("NestedScrollView", { ...this.props });
+          const { body, children, ...otherProps } = this.props;
+          return (0, withNamedSlots_1.withNamedSlots)("NestedScrollView", { ...otherProps, body }, body ? void 0 : children);
         }
       };
       exports.NestedScrollView = NestedScrollView;
@@ -25704,7 +26151,7 @@ ${stack}`;
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.Overlay = void 0;
       var react_1 = __importDefault(require_react_production());
-      var Overlay2 = class extends react_1.default.Component {
+      var Overlay = class extends react_1.default.Component {
         render() {
           return react_1.default.createElement("Overlay", {
             visible: this.props.visible,
@@ -25713,7 +26160,7 @@ ${stack}`;
           }, this.props.children);
         }
       };
-      exports.Overlay = Overlay2;
+      exports.Overlay = Overlay;
     }
   });
 
@@ -26027,9 +26474,10 @@ ${stack}`;
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.Dismissible = void 0;
       var react_1 = __importDefault(require_react_production());
+      var withNamedSlots_1 = require_withNamedSlots();
       var Dismissible = class extends react_1.default.Component {
         render() {
-          return react_1.default.createElement("Dismissible", { ...this.props });
+          return (0, withNamedSlots_1.withNamedSlots)("Dismissible", this.props, this.props.children);
         }
       };
       exports.Dismissible = Dismissible;
@@ -26091,6 +26539,7 @@ ${stack}`;
       __exportStar(require_Scaffold(), exports);
       __exportStar(require_AppBar(), exports);
       __exportStar(require_FlutterProps(), exports);
+      __exportStar(require_withNamedSlots(), exports);
       __exportStar(require_PageView(), exports);
       __exportStar(require_GridView(), exports);
       __exportStar(require_ListTile(), exports);
@@ -26317,6 +26766,113 @@ ${stack}`;
     }
   });
 
+  // ../../fuickjs_framework/fuickjs/dist/hooks/useTimer.js
+  var require_useTimer = __commonJS({
+    "../../fuickjs_framework/fuickjs/dist/hooks/useTimer.js"(exports) {
+      "use strict";
+      Object.defineProperty(exports, "__esModule", { value: true });
+      exports.useTimeout = useTimeout;
+      exports.useInterval = useInterval;
+      var react_1 = require_react_production();
+      function useTimeout(fn, delay) {
+        const fnRef = (0, react_1.useRef)(fn);
+        fnRef.current = fn;
+        (0, react_1.useEffect)(() => {
+          if (delay === null || delay === void 0)
+            return;
+          const id = setTimeout(() => fnRef.current(), delay);
+          return () => clearTimeout(id);
+        }, [delay]);
+      }
+      function useInterval(fn, delay) {
+        const fnRef = (0, react_1.useRef)(fn);
+        fnRef.current = fn;
+        (0, react_1.useEffect)(() => {
+          if (delay === null || delay === void 0)
+            return;
+          const id = setInterval(() => fnRef.current(), delay);
+          return () => clearInterval(id);
+        }, [delay]);
+      }
+    }
+  });
+
+  // ../../fuickjs_framework/fuickjs/dist/hooks/useWebSocket.js
+  var require_useWebSocket = __commonJS({
+    "../../fuickjs_framework/fuickjs/dist/hooks/useWebSocket.js"(exports) {
+      "use strict";
+      Object.defineProperty(exports, "__esModule", { value: true });
+      exports.useWebSocket = useWebSocket;
+      var react_1 = require_react_production();
+      var OPEN = 1;
+      var CLOSED = 3;
+      function useWebSocket(url, options = {}) {
+        const { protocols, enabled = true } = options;
+        const optionsRef = (0, react_1.useRef)(options);
+        optionsRef.current = options;
+        const socketRef = (0, react_1.useRef)(null);
+        const [readyState, setReadyState] = (0, react_1.useState)(CLOSED);
+        const protocolsKey = JSON.stringify(protocols ?? "");
+        (0, react_1.useEffect)(() => {
+          if (!enabled || !url) {
+            setReadyState(CLOSED);
+            return;
+          }
+          const Ctor = globalThis.WebSocket;
+          if (typeof Ctor !== "function") {
+            console.warn("[useWebSocket] globalThis.WebSocket is unavailable; the connection was skipped.");
+            return;
+          }
+          const socket = new Ctor(url, protocols);
+          socketRef.current = socket;
+          setReadyState(socket.readyState);
+          socket.onopen = () => {
+            setReadyState(OPEN);
+            optionsRef.current.onOpen?.();
+          };
+          socket.onmessage = (event) => {
+            optionsRef.current.onMessage?.(event?.data);
+          };
+          socket.onerror = () => {
+            optionsRef.current.onError?.();
+          };
+          socket.onclose = (event) => {
+            setReadyState(CLOSED);
+            optionsRef.current.onClose?.({
+              code: event?.code ?? 1006,
+              reason: event?.reason ?? "",
+              wasClean: event?.wasClean ?? false
+            });
+          };
+          return () => {
+            socketRef.current = null;
+            socket.onopen = null;
+            socket.onmessage = null;
+            socket.onerror = null;
+            socket.onclose = null;
+            try {
+              socket.close(1e3, "unmounted");
+            } catch (e) {
+              console.warn("[useWebSocket] close() on unmount failed:", e);
+            }
+          };
+        }, [url, protocolsKey, enabled]);
+        const send = (0, react_1.useCallback)((data) => {
+          const socket = socketRef.current;
+          if (!socket || socket.readyState !== OPEN) {
+            console.warn(`[useWebSocket] send() ignored: socket is not open (readyState=${socket?.readyState ?? "none"}).`);
+            return;
+          }
+          socket.send(data);
+        }, []);
+        const close = (0, react_1.useCallback)((code, reason) => {
+          socketRef.current?.close(code, reason);
+        }, []);
+        return { readyState, send, close };
+      }
+    }
+  });
+
   // ../../fuickjs_framework/fuickjs/dist/hooks/index.js
   var require_hooks2 = __commonJS({
     "../../fuickjs_framework/fuickjs/dist/hooks/index.js"(exports) {
@@ -26340,6 +26896,8 @@ ${stack}`;
       Object.defineProperty(exports, "__esModule", { value: true });
       __exportStar(require_hooks(), exports);
       __exportStar(require_useAnimation(), exports);
+      __exportStar(require_useTimer(), exports);
+      __exportStar(require_useWebSocket(), exports);
     }
   });
 
@@ -26571,6 +27129,52 @@ ${stack}`;
     }
   });
 
+  // ../../fuickjs_framework/fuickjs/dist/services/AudioService.js
+  var require_AudioService = __commonJS({
+    "../../fuickjs_framework/fuickjs/dist/services/AudioService.js"(exports) {
+      "use strict";
+      Object.defineProperty(exports, "__esModule", { value: true });
+      exports.AudioService = void 0;
+      var node_1 = require_node();
+      var AudioService = class {
+        /** 播放一次音效。src 为 bundle 内相对路径，如 'audio/eat.wav'。 */
+        static play(src, options) {
+          const path = (0, node_1.resolveBundleAssetPath)(src);
+          if (typeof path !== "string")
+            return;
+          void dartCallNativeAsync("Audio.play", {
+            src: path,
+            volume: options?.volume ?? 1,
+            throttle: options?.throttle !== false
+          });
+        }
+        /** 预加载音效，消除首次播放的解码延迟（建议进页时批量调用）。 */
+        static preload(srcs) {
+          if (!Array.isArray(srcs) || srcs.length === 0)
+            return;
+          const paths = srcs.map((s) => (0, node_1.resolveBundleAssetPath)(s)).filter((p) => typeof p === "string");
+          if (paths.length === 0)
+            return;
+          void dartCallNativeAsync("Audio.preload", { srcs: paths });
+        }
+        /** 停止并释放所有已加载的音效（离开页面时调用）。 */
+        static stopAll() {
+          void dartCallNativeAsync("Audio.stopAll", {});
+        }
+        /**
+         * 诊断：返回每个音效的文件是否存在、字节数与可解析出的时长。
+         * 「听不见」时先看这个 —— 能立刻区分是资源没打进包、解码失败，还是播放链路问题。
+         */
+        static probe(srcs) {
+          if (!Array.isArray(srcs) || srcs.length === 0)
+            return;
+          void dartCallNativeAsync("Audio.probe", { srcs });
+        }
+      };
+      exports.AudioService = AudioService;
+    }
+  });
+
   // ../../fuickjs_framework/fuickjs/dist/services/index.js
   var require_services = __commonJS({
     "../../fuickjs_framework/fuickjs/dist/services/index.js"(exports) {
@@ -26592,7 +27196,7 @@ ${stack}`;
         for (var p in m) if (p !== "default" && !Object.prototype.hasOwnProperty.call(exports2, p)) __createBinding(exports2, m, p);
       };
       Object.defineProperty(exports, "__esModule", { value: true });
-      exports.ErrorReportService = exports.SoundService = exports.AnimationService = exports.UIService = exports.NavigatorService = exports.NetworkService = exports.DeviceInfoService = exports.LocalStorageService = exports.LifecycleService = exports.PickerService = exports.DialogService = exports.ToastService = void 0;
+      exports.ErrorReportService = exports.AudioService = exports.SoundService = exports.AnimationService = exports.UIService = exports.NavigatorService = exports.NetworkService = exports.DeviceInfoService = exports.LocalStorageService = exports.LifecycleService = exports.PickerService = exports.DialogService = exports.ToastService = void 0;
       var ToastService_1 = require_ToastService();
       Object.defineProperty(exports, "ToastService", { enumerable: true, get: function() {
         return ToastService_1.ToastService;
@@ -26638,6 +27242,10 @@ ${stack}`;
       var SoundService_1 = require_SoundService();
       Object.defineProperty(exports, "SoundService", { enumerable: true, get: function() {
         return SoundService_1.SoundService;
+      } });
+      var AudioService_1 = require_AudioService();
+      Object.defineProperty(exports, "AudioService", { enumerable: true, get: function() {
+        return AudioService_1.AudioService;
       } });
       var ErrorReportService_1 = require_ErrorReportService();
       Object.defineProperty(exports, "ErrorReportService", { enumerable: true, get: function() {
@@ -26700,6 +27308,48 @@ ${stack}`;
     }
   });
 
+  // ../../fuickjs_framework/fuickjs/dist/theme/hooks.js
+  var require_hooks4 = __commonJS({
+    "../../fuickjs_framework/fuickjs/dist/theme/hooks.js"(exports) {
+      "use strict";
+      Object.defineProperty(exports, "__esModule", { value: true });
+      exports.useThemeColors = useThemeColors;
+      var react_1 = require_react_production();
+      var Theme_1 = require_Theme();
+      function useThemeColors() {
+        const [, forceUpdate] = (0, react_1.useReducer)((c) => c + 1, 0);
+        (0, react_1.useEffect)(() => Theme_1.Theme.subscribe(() => forceUpdate()), []);
+        return Theme_1.theme;
+      }
+    }
+  });
+
+  // ../../fuickjs_framework/fuickjs/dist/theme/index.js
+  var require_theme = __commonJS({
+    "../../fuickjs_framework/fuickjs/dist/theme/index.js"(exports) {
+      "use strict";
+      Object.defineProperty(exports, "__esModule", { value: true });
+      exports.useThemeColors = exports.THEME_PERSIST_KEY = exports.DEFAULT_THEME_COLORS = exports.theme = exports.Theme = void 0;
+      var Theme_1 = require_Theme();
+      Object.defineProperty(exports, "Theme", { enumerable: true, get: function() {
+        return Theme_1.Theme;
+      } });
+      Object.defineProperty(exports, "theme", { enumerable: true, get: function() {
+        return Theme_1.theme;
+      } });
+      Object.defineProperty(exports, "DEFAULT_THEME_COLORS", { enumerable: true, get: function() {
+        return Theme_1.DEFAULT_THEME_COLORS;
+      } });
+      Object.defineProperty(exports, "THEME_PERSIST_KEY", { enumerable: true, get: function() {
+        return Theme_1.THEME_PERSIST_KEY;
+      } });
+      var hooks_1 = require_hooks4();
+      Object.defineProperty(exports, "useThemeColors", { enumerable: true, get: function() {
+        return hooks_1.useThemeColors;
+      } });
+    }
+  });
+
   // ../../fuickjs_framework/fuickjs/dist/store/index.js
   var require_store = __commonJS({
     "../../fuickjs_framework/fuickjs/dist/store/index.js"(exports) {
@@ -26746,7 +27396,7 @@ ${stack}`;
         for (var p in m) if (p !== "default" && !Object.prototype.hasOwnProperty.call(exports2, p)) __createBinding(exports2, m, p);
       };
       Object.defineProperty(exports, "__esModule", { value: true });
-      exports.MessageEvent = exports.CloseEvent = exports.WebSocket = void 0;
+      exports.MessageEvent = exports.CloseEvent = exports.WebSocket = exports.hydrateStorage = void 0;
       require_polyfill();
       __exportStar(require_core2(), exports);
       __exportStar(require_widgets(), exports);
@@ -26755,10 +27405,15 @@ ${stack}`;
       __exportStar(require_runtime2(), exports);
       __exportStar(require_services(), exports);
       __exportStar(require_i18n2(), exports);
+      __exportStar(require_theme(), exports);
       __exportStar(require_store(), exports);
       __exportStar(require_timer(), exports);
       __exportStar(require_console(), exports);
       __exportStar(require_fetch(), exports);
+      var storage_1 = require_storage();
+      Object.defineProperty(exports, "hydrateStorage", { enumerable: true, get: function() {
+        return storage_1.hydrateStorage;
+      } });
       var websocket_1 = require_websocket();
       Object.defineProperty(exports, "WebSocket", { enumerable: true, get: function() {
         return websocket_1.WebSocket;
@@ -26773,736 +27428,125 @@ ${stack}`;
     }
   });
 
-  // src/game-entry.tsx
-  var import_react7 = __toESM(require_react_production());
-  var import_fuickjs7 = __toESM(require_dist());
-
-  // src/pages/game.tsx
-  var import_react6 = __toESM(require_react_production());
-  var import_fuickjs6 = __toESM(require_dist());
-
-  // src/game/config.ts
-  var TICK_RATE = 30;
-  var DT = 1 / TICK_RATE;
-  var VW = 360;
-  var VH = 640;
-  var CENTER_X = VW / 2;
-  var CENTER_Y = VH / 2;
-  var PLAYER_SPEED = 95;
-  var JOY_MAX_R = 50;
-  var ORBIT_SPEED = 0.7;
-  var SPAWN_GAP_MIN = 24;
-  var SPAWN_GAP_MAX = 70;
-  var DESPAWN_DIST = 430;
-  var CAPTURE_RANGE = 26;
-  var TARGET_ENTITIES = 18;
-  var DAMAGE = 25;
-  var MAX_HEALTH = 100;
-  var HIT_FLASH_FRAMES = 12;
-  var BIG_PER_MINUTE = 2;
-  var BIG_WINDOW = 60;
-  var MATTER_FLOOR = 2;
-  var MATTER_CAP = 2e3;
-  var GROWTH = 0.6;
-  var GROWTH_CAP = 1.2;
-  var STAGES = [
-    { id: 1, name: "\u9668\u77F3", reachMatter: 0, r: 5, color: "#9e9e9e", canCapture: false, glow: false },
-    { id: 2, name: "\u5C0F\u884C\u661F", reachMatter: 100, r: 9, color: "#a1887f", canCapture: false, glow: false },
-    { id: 3, name: "\u77EE\u661F", reachMatter: 300, r: 14, color: "#ffcc80", canCapture: false, glow: false },
-    { id: 4, name: "\u5CA9\u77F3\u884C\u661F", reachMatter: 800, r: 20, color: "#8d6e63", canCapture: true, glow: false },
-    { id: 5, name: "\u6C14\u6001\u884C\u661F", reachMatter: 1e3, r: 27, color: "#ffb74d", canCapture: true, glow: false },
-    { id: 6, name: "\u77EE\u6052\u661F", reachMatter: 1500, r: 35, color: "#fff176", canCapture: true, glow: true },
-    { id: 7, name: "\u6052\u661F", reachMatter: 2e3, r: 45, color: "#ffd54f", canCapture: true, glow: true },
-    { id: 8, name: "\u8D85\u5DE8\u661F", reachMatter: 3e3, r: 57, color: "#ff7043", canCapture: true, glow: true },
-    { id: 9, name: "\u4E2D\u5B50\u661F", reachMatter: 3500, r: 70, color: "#b39ddb", canCapture: true, glow: true },
-    { id: 10, name: "\u9ED1\u6D1E", reachMatter: 4e3, r: 84, color: "#000000", canCapture: true, glow: true },
-    { id: 11, name: "\u5B87\u5B99", reachMatter: 5e3, r: 100, color: "#ffffff", canCapture: true, glow: true }
-  ];
-  var FINAL_MATTER = 5e3;
-
-  // src/game/engine.ts
-  var rand = (min, max) => min + Math.random() * (max - min);
-  function dist(ax, ay, bx, by) {
-    return Math.hypot(ax - bx, ay - by);
-  }
-  function createGame() {
-    const state = {
-      status: "playing",
-      player: {
-        id: 0,
-        x: 0,
-        y: 0,
-        vx: 0,
-        vy: 0,
-        radius: STAGES[0].r,
-        power: 0,
-        matterValue: 0,
-        isSatellite: false
-      },
-      entities: [],
-      satellites: [],
-      matter: 0,
-      stageIndex: 0,
-      health: MAX_HEALTH,
-      maxHealth: MAX_HEALTH,
-      time: 0,
-      bigSpawnTimes: [],
-      nextEntityId: 1,
-      hitFlash: 0,
-      blockFlash: 0
-    };
-    while (state.entities.length < TARGET_ENTITIES) {
-      spawnEntity(state);
-    }
-    return state;
-  }
-  function spawnEntity(state) {
-    const pr = state.stageIndex;
-    const p = state.player;
-    const r = Math.random();
-    let category;
-    if (r < 0.5) category = "small";
-    else if (r < 0.85) category = "mid";
-    else category = "big";
-    if (category === "big") {
-      state.bigSpawnTimes = state.bigSpawnTimes.filter(
-        (t) => state.time - t <= BIG_WINDOW
-      );
-      if (state.bigSpawnTimes.length >= BIG_PER_MINUTE) {
-        category = "small";
-      }
-    }
-    let power;
-    let radius;
-    if (category === "small") {
-      power = Math.max(0, pr - 1 - Math.floor(Math.random() * 2));
-      radius = STAGES[power].r * rand(0.5, 0.85);
-    } else if (category === "mid") {
-      power = pr;
-      if (Math.random() < 0.5) {
-        radius = p.radius * rand(0.5, 0.85);
-      } else {
-        radius = p.radius * rand(1, 1.25);
-      }
-    } else {
-      power = Math.min(STAGES.length - 1, pr + 2 + Math.floor(Math.random() * 2));
-      radius = STAGES[power].r;
-      state.bigSpawnTimes.push(state.time);
-    }
-    radius = Math.max(1, radius);
-    const matterValue = Math.max(
-      MATTER_FLOOR,
-      Math.min(MATTER_CAP, Math.round(radius * 0.6))
-    );
-    const ang = Math.random() * Math.PI * 2;
-    const d = p.radius + radius + rand(SPAWN_GAP_MIN, SPAWN_GAP_MAX);
-    const sp = rand(8, 20);
-    const sang = Math.random() * Math.PI * 2;
-    state.entities.push({
-      id: state.nextEntityId++,
-      x: p.x + Math.cos(ang) * d,
-      y: p.y + Math.sin(ang) * d,
-      vx: Math.cos(sang) * sp,
-      vy: Math.sin(sang) * sp,
-      radius,
-      power,
-      matterValue,
-      isSatellite: false
-    });
-  }
-  function forceSpawnNext(state) {
-    const pr = state.stageIndex;
-    if (pr >= STAGES.length - 1) return;
-    const p = state.player;
-    const power = pr + 1;
-    const radius = STAGES[power].r;
-    const matterValue = Math.max(
-      MATTER_FLOOR,
-      Math.min(MATTER_CAP, Math.round(radius * 0.6))
-    );
-    const ang = Math.random() * Math.PI * 2;
-    const d = p.radius + radius + rand(SPAWN_GAP_MIN, SPAWN_GAP_MAX);
-    const sp = rand(8, 20);
-    const sang = Math.random() * Math.PI * 2;
-    state.entities.push({
-      id: state.nextEntityId++,
-      x: p.x + Math.cos(ang) * d,
-      y: p.y + Math.sin(ang) * d,
-      vx: Math.cos(sang) * sp,
-      vy: Math.sin(sang) * sp,
-      radius,
-      power,
-      matterValue,
-      isSatellite: false
-    });
-  }
-  function absorb(state, e) {
-    let gain = e.matterValue;
-    if (state.stageIndex >= 8 && e.power <= 6) {
-      gain += Math.round(e.matterValue * 0.5);
-    }
-    state.matter += gain;
-    const base = STAGES[state.stageIndex].r;
-    state.player.radius = Math.min(state.player.radius + GROWTH, base * GROWTH_CAP);
-    const heal = Math.min(state.maxHealth - state.health, 1);
-    state.health = Math.min(state.maxHealth, state.health + heal);
-    e.removed = true;
-  }
-  function resolveCollision(state, e) {
-    const p = state.player;
-    const pr = state.stageIndex;
-    const rr = p.radius + e.radius;
-    if (dist(p.x, p.y, e.x, e.y) >= rr) return;
-    if (e.power < pr) {
-      absorb(state, e);
-      return;
-    }
-    if (e.power > pr) {
-      state.health = 0;
-      state.hitFlash = HIT_FLASH_FRAMES;
-      state.status = "gameover";
-      return;
-    }
-    if (e.radius < p.radius * 0.95) {
-      absorb(state, e);
-      return;
-    }
-    const canShield = state.stageIndex >= 3 && state.satellites.length > 0;
-    if (canShield) {
-      state.satellites.splice(0, 1);
-      state.blockFlash = HIT_FLASH_FRAMES;
-    } else {
-      state.health -= DAMAGE;
-      state.hitFlash = HIT_FLASH_FRAMES;
-    }
-    e.removed = true;
-    if (state.health <= 0) {
-      state.health = 0;
-      state.status = "gameover";
-    }
-  }
-  function tryCapture(state) {
-    if (!STAGES[state.stageIndex].canCapture) return;
-    const p = state.player;
-    let bestIdx = -1;
-    let bestD = Infinity;
-    for (let i = 0; i < state.entities.length; i++) {
-      const e2 = state.entities[i];
-      const d = dist(p.x, p.y, e2.x, e2.y);
-      if (d <= p.radius + e2.radius + CAPTURE_RANGE && d < bestD) {
-        bestD = d;
-        bestIdx = i;
-      }
-    }
-    if (bestIdx < 0) return;
-    const e = state.entities[bestIdx];
-    state.entities.splice(bestIdx, 1);
-    e.isSatellite = true;
-    e.angle = Math.random() * Math.PI * 2;
-    e.orbitRadius = p.radius * (1.4 + 0.25 * state.satellites.length);
-    state.satellites.push(e);
-  }
-  function forceLevelUp(state) {
-    if (state.stageIndex >= STAGES.length - 1) return;
-    state.stageIndex++;
-    state.player.radius = STAGES[state.stageIndex].r;
-    state.player.power = state.stageIndex;
-    state.health = state.maxHealth;
-    state.matter = STAGES[state.stageIndex].reachMatter;
-  }
-  function step(state, input, dt = DT) {
-    if (state.status !== "playing") return;
-    state.time += dt;
-    if (state.hitFlash > 0) state.hitFlash--;
-    if (state.blockFlash > 0) state.blockFlash--;
-    const speed = PLAYER_SPEED;
-    const mag = Math.hypot(input.dx, input.dy);
-    if (mag > 1 && input.intensity > 0) {
-      const vx = input.dx / mag * speed * input.intensity;
-      const vy = input.dy / mag * speed * input.intensity;
-      state.player.x += vx * dt;
-      state.player.y += vy * dt;
-    }
-    for (const e of state.entities) {
-      e.x += e.vx * dt;
-      e.y += e.vy * dt;
-    }
-    for (const s of state.satellites) {
-      s.angle = (s.angle ?? 0) + ORBIT_SPEED * dt;
-    }
-    for (const e of state.entities) {
-      if (e.removed) continue;
-      resolveCollision(state, e);
-    }
-    state.entities = state.entities.filter((e) => !e.removed);
-    state.entities = state.entities.filter(
-      (e) => dist(state.player.x, state.player.y, e.x, e.y) <= DESPAWN_DIST
-    );
-    while (state.entities.length < TARGET_ENTITIES) {
-      spawnEntity(state);
-    }
-    if (state.stageIndex < STAGES.length - 1 && !state.entities.some((e) => e.power === state.stageIndex + 1)) {
-      forceSpawnNext(state);
-    }
-    while (state.stageIndex < STAGES.length - 1 && state.matter >= STAGES[state.stageIndex + 1].reachMatter) {
-      state.stageIndex++;
-      state.player.radius = STAGES[state.stageIndex].r;
-      state.player.power = state.stageIndex;
-      state.matter = STAGES[state.stageIndex].reachMatter;
-    }
-    if (state.stageIndex === STAGES.length - 1 && state.matter >= FINAL_MATTER) {
-      state.status = "win";
-    }
-  }
-
-  // src/store/game.ts
-  var GameStore = class {
-    constructor() {
-      this.listeners = /* @__PURE__ */ new Set();
-      this.state = createGame();
-    }
-    getState() {
-      return this.state;
-    }
-    /** 覆盖整个状态（用于重新开始）。 */
-    setState(next) {
-      this.state = next;
-      this.notify();
-    }
-    /** 引擎就地修改后通知订阅者重渲染。 */
-    notify() {
-      this.listeners.forEach((l) => l());
-    }
-    subscribe(listener) {
-      this.listeners.add(listener);
-      return () => {
-        this.listeners.delete(listener);
+  // ../../fuickjs_community/web_view/dist/WebView.js
+  var require_WebView = __commonJS({
+    "../../fuickjs_community/web_view/dist/WebView.js"(exports) {
+      "use strict";
+      var __importDefault = exports && exports.__importDefault || function(mod) {
+        return mod && mod.__esModule ? mod : { "default": mod };
       };
+      Object.defineProperty(exports, "__esModule", { value: true });
+      exports.WebView = void 0;
+      var react_1 = __importDefault(require_react_production());
+      var _idCounter = 0;
+      var WebView2 = class extends react_1.default.Component {
+        constructor() {
+          super(...arguments);
+          this._internalRefId = `__webview_${++_idCounter}`;
+        }
+        get _refId() {
+          return this.props.refId ?? this._internalRefId;
+        }
+        callNativeCommand(method, args) {
+          void dartCallNativeAsync("UI.componentCommand", {
+            refId: this._refId,
+            method,
+            args: args ?? null,
+            nodeType: "WebView"
+          });
+        }
+        loadUrl(url) {
+          this.callNativeCommand("loadUrl", { url });
+        }
+        reload() {
+          this.callNativeCommand("reload");
+        }
+        goBack() {
+          this.callNativeCommand("goBack");
+        }
+        goForward() {
+          this.callNativeCommand("goForward");
+        }
+        evaluateJavascript(js) {
+          this.callNativeCommand("evaluateJavascript", { js });
+        }
+        render() {
+          return react_1.default.createElement("WebView", { ...this.props, refId: this._refId });
+        }
+      };
+      exports.WebView = WebView2;
     }
-    /** 重新开始一局。 */
-    reset() {
-      this.setState(createGame());
-    }
-  };
+  });
 
-  // src/components/GameField.tsx
+  // ../../fuickjs_community/web_view/dist/index.js
+  var require_dist2 = __commonJS({
+    "../../fuickjs_community/web_view/dist/index.js"(exports) {
+      "use strict";
+      var __createBinding = exports && exports.__createBinding || (Object.create ? function(o, m, k, k2) {
+        if (k2 === void 0) k2 = k;
+        var desc = Object.getOwnPropertyDescriptor(m, k);
+        if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+          desc = { enumerable: true, get: function() {
+            return m[k];
+          } };
+        }
+        Object.defineProperty(o, k2, desc);
+      } : function(o, m, k, k2) {
+        if (k2 === void 0) k2 = k;
+        o[k2] = m[k];
+      });
+      var __exportStar = exports && exports.__exportStar || function(m, exports2) {
+        for (var p in m) if (p !== "default" && !Object.prototype.hasOwnProperty.call(exports2, p)) __createBinding(exports2, m, p);
+      };
+      Object.defineProperty(exports, "__esModule", { value: true });
+      __exportStar(require_WebView(), exports);
+    }
+  });
+
+  // src/mc/index.tsx
   var import_react = __toESM(require_react_production());
   var import_fuickjs = __toESM(require_dist());
-  var MARGIN = 80;
-  var shade = (hex, amt) => {
-    const h = hex.replace("#", "");
-    const r = parseInt(h.substr(0, 2), 16);
-    const g = parseInt(h.substr(2, 2), 16);
-    const b = parseInt(h.substr(4, 2), 16);
-    const t = amt < 0 ? 0 : 255;
-    const p = Math.abs(amt);
-    const mix = (c) => Math.round((t - c) * p + c);
-    const to2 = (n) => n.toString(16).padStart(2, "0");
-    return "#" + to2(mix(r)) + to2(mix(g)) + to2(mix(b));
-  };
-  var withAlpha = (hex6, a) => {
-    const al = Math.max(0, Math.min(255, Math.round(a * 255))).toString(16).padStart(2, "0");
-    return hex6 + al;
-  };
-  var visFor = (power) => {
-    const stage = STAGES[power] ?? STAGES[0];
-    const blackhole = stage.color === "#000000";
-    const light = stage.glow && !blackhole ? "#ffffff" : shade(stage.color, 0.35);
-    const dark = shade(stage.color, -0.45);
-    return { mid: stage.color, light, dark, glow: stage.glow, blackhole };
-  };
-  function GameField({ state }) {
-    const p = state.player;
-    const ox = CENTER_X - p.x;
-    const oy = CENTER_Y - p.y;
-    const renderBody = (sx, sy, body, isPlayer) => {
-      const r = body.radius;
-      const d = r * 2;
-      const vis = visFor(body.power);
-      const shadowColor = body.power === 10 ? "#7c4dff" : vis.mid;
-      let gradient;
-      if (vis.blackhole) {
-        gradient = {
-          type: "radial",
-          colors: ["#050505", "#000000", "#000000", "#ffb300", "#fff3e0", "#ff7043", "#1a0a00"],
-          stops: [0, 0.62, 0.74, 0.82, 0.9, 0.96, 1]
-        };
-      } else if (vis.glow) {
-        gradient = { type: "radial", colors: ["#ffffff", vis.mid, vis.dark], stops: [0, 0.4, 1] };
-      } else {
-        gradient = { type: "radial", colors: [vis.light, vis.mid, vis.dark], stops: [0, 0.55, 1] };
-      }
-      const glowColor = vis.glow ? vis.light : shadowColor;
-      const haloR = r + 22;
-      const bhR = r + 30;
-      const halo = vis.glow && !vis.blackhole ? /* @__PURE__ */ import_react.default.createElement(import_fuickjs.Positioned, { left: sx - haloR, top: sy - haloR, width: haloR * 2, height: haloR * 2 }, /* @__PURE__ */ import_react.default.createElement(
-        import_fuickjs.Container,
-        {
-          width: haloR * 2,
-          height: haloR * 2,
-          decoration: {
-            color: withAlpha(glowColor, 0.25),
-            borderRadius: haloR,
-            boxShadow: { color: glowColor, blurRadius: 20 }
-          }
-        }
-      )) : vis.blackhole ? /* @__PURE__ */ import_react.default.createElement(import_fuickjs.Positioned, { left: sx - bhR, top: sy - bhR, width: bhR * 2, height: bhR * 2 }, /* @__PURE__ */ import_react.default.createElement(
-        import_fuickjs.Container,
-        {
-          width: bhR * 2,
-          height: bhR * 2,
-          decoration: {
-            color: withAlpha("#7c4dff", 0.16),
-            borderRadius: bhR,
-            boxShadow: { color: "#7c4dff", blurRadius: 24 }
-          }
-        }
-      )) : null;
-      const core = /* @__PURE__ */ import_react.default.createElement(import_fuickjs.Positioned, { left: sx - r, top: sy - r, width: d, height: d }, /* @__PURE__ */ import_react.default.createElement(
-        import_fuickjs.Container,
-        {
-          width: d,
-          height: d,
-          decoration: {
-            gradient,
-            borderRadius: r,
-            border: isPlayer ? { color: "#ffffff", width: 2 } : void 0
-          }
-        }
-      ));
-      return /* @__PURE__ */ import_react.default.createElement(import_react.default.Fragment, null, halo, core);
-    };
-    const bodies = [];
-    for (const e of state.entities) {
-      const sx = e.x + ox;
-      const sy = e.y + oy;
-      if (sx < -MARGIN || sx > VW + MARGIN || sy < -MARGIN || sy > VH + MARGIN) continue;
-      bodies.push(
-        /* @__PURE__ */ import_react.default.createElement(import_react.default.Fragment, { key: `e${e.id}` }, renderBody(sx, sy, e, false))
-      );
+  var import_web_view = __toESM(require_dist2());
+  function resolveGameUrl() {
+    const info = globalThis.__FUICK_BUNDLE__;
+    const root = info?.root;
+    if (root) {
+      let dir = root.replace(/\\/g, "/").replace(/\/+$/, "");
+      if (!dir.startsWith("/")) dir = `/${dir}`;
+      return `file://${encodeURI(dir)}/assets/index.html`;
     }
-    const sats = [];
-    for (const s of state.satellites) {
-      const a = s.angle ?? 0;
-      const sx = CENTER_X + Math.cos(a) * (s.orbitRadius ?? 0);
-      const sy = CENTER_Y + Math.sin(a) * (s.orbitRadius ?? 0);
-      sats.push(
-        /* @__PURE__ */ import_react.default.createElement(import_react.default.Fragment, { key: `s${s.id}` }, renderBody(sx, sy, s, false))
-      );
-    }
-    return /* @__PURE__ */ import_react.default.createElement(import_fuickjs.Stack, null, /* @__PURE__ */ import_react.default.createElement(import_fuickjs.Container, { width: VW, height: VH, color: "#05060f" }), bodies, sats, /* @__PURE__ */ import_react.default.createElement(import_react.default.Fragment, { key: "player" }, renderBody(CENTER_X, CENTER_Y, p, true)));
+    if (typeof window !== "undefined") return "mc/index.html";
+    return "";
   }
-
-  // src/components/Hud.tsx
-  var import_react2 = __toESM(require_react_production());
-  var import_fuickjs2 = __toESM(require_dist());
-  var BAR_W = VW - 20;
-  function Hud({ state }) {
-    const cur = STAGES[state.stageIndex];
-    let pct;
-    let nextName;
-    if (state.stageIndex < STAGES.length - 1) {
-      const next = STAGES[state.stageIndex + 1];
-      pct = (state.matter - cur.reachMatter) / (next.reachMatter - cur.reachMatter);
-      nextName = next.name;
-    } else {
-      pct = state.matter / FINAL_MATTER;
-      nextName = "\u53E6\u4E00\u4E2A\u5B87\u5B99";
+  function GamePage() {
+    const url = resolveGameUrl();
+    if (!url) {
+      return /* @__PURE__ */ import_react.default.createElement(import_fuickjs.Scaffold, { backgroundColor: "#142316" }, /* @__PURE__ */ import_react.default.createElement(import_fuickjs.SafeArea, null, /* @__PURE__ */ import_react.default.createElement(import_fuickjs.Container, { alignment: "center", padding: 24, width: 9999 }, /* @__PURE__ */ import_react.default.createElement(
+        import_fuickjs.Text,
+        {
+          text: "\u6E38\u620F\u8D44\u6E90\u672A\u5C31\u7EEA\uFF1A\u8BF7\u91CD\u65B0\u5B89\u88C5\u5305\u542B mc bundle \u7684\u65E0\u754C\u7248\u672C\u3002",
+          color: "#f3ead9",
+          fontSize: 15,
+          textAlign: "center"
+        }
+      ))));
     }
-    pct = Math.max(0, Math.min(1, pct));
-    const maxH = state.maxHealth && state.maxHealth > 0 ? state.maxHealth : 100;
-    const hp = Math.max(0, Math.min(1, state.health / maxH));
-    return /* @__PURE__ */ import_react2.default.createElement(import_fuickjs2.Container, { width: VW, padding: 10, color: "rgba(0,0,0,0.35)" }, /* @__PURE__ */ import_react2.default.createElement(import_fuickjs2.Column, { crossAxisAlignment: "start" }, /* @__PURE__ */ import_react2.default.createElement(
-      import_fuickjs2.Text,
+    return /* @__PURE__ */ import_react.default.createElement(import_fuickjs.Scaffold, { backgroundColor: "#142316" }, /* @__PURE__ */ import_react.default.createElement(import_fuickjs.SafeArea, null, /* @__PURE__ */ import_react.default.createElement(
+      import_web_view.WebView,
       {
-        text: `${cur.name}\u3000\u7269\u8D28 ${Math.floor(state.matter)}`,
-        color: "#ffffff",
-        fontSize: 16,
-        fontWeight: "bold"
-      }
-    ), /* @__PURE__ */ import_react2.default.createElement(import_fuickjs2.SizedBox, { height: 6 }), /* @__PURE__ */ import_react2.default.createElement(
-      import_fuickjs2.LinearProgressIndicator,
-      {
-        value: pct,
-        color: "#4fc3f7",
-        backgroundColor: "rgba(255,255,255,0.20)",
-        strokeWidth: 10,
-        borderRadius: 5
-      }
-    ), /* @__PURE__ */ import_react2.default.createElement(import_fuickjs2.SizedBox, { height: 4 }), /* @__PURE__ */ import_react2.default.createElement(
-      import_fuickjs2.Text,
-      {
-        text: `\u8DDD\u300C${nextName}\u300D\u8FD8\u9700 ${Math.max(0, Math.ceil((state.stageIndex < STAGES.length - 1 ? STAGES[state.stageIndex + 1].reachMatter : FINAL_MATTER) - state.matter))}`,
-        color: "#cfd8dc",
-        fontSize: 12
-      }
-    ), /* @__PURE__ */ import_react2.default.createElement(import_fuickjs2.SizedBox, { height: 8 }), /* @__PURE__ */ import_react2.default.createElement(
-      import_fuickjs2.Text,
-      {
-        text: `HP ${Math.ceil(state.health)} / ${maxH}`,
-        color: "#ff8a80",
-        fontSize: 12,
-        fontWeight: "bold"
-      }
-    ), /* @__PURE__ */ import_react2.default.createElement(import_fuickjs2.SizedBox, { height: 3 }), /* @__PURE__ */ import_react2.default.createElement(
-      import_fuickjs2.LinearProgressIndicator,
-      {
-        value: hp,
-        color: hp > 0.5 ? "#66bb6a" : hp > 0.25 ? "#ffa726" : "#ef5350",
-        backgroundColor: "rgba(255,255,255,0.18)",
-        strokeWidth: 12,
-        borderRadius: 6
+        url,
+        refId: "mc-game",
+        javaScriptEnabled: true,
+        onLoadError: (info) => console.error("[mc] webview load error:", info)
       }
     )));
   }
-
-  // src/components/Joystick.tsx
-  var import_react3 = __toESM(require_react_production());
-  var import_fuickjs3 = __toESM(require_dist());
-  var JOY_SIZE = 120;
-  var KNOB = 46;
-  var CENTER = JOY_SIZE / 2;
-  function Joystick({ inputRef }) {
-    const accumRef = (0, import_react3.useRef)({ x: 0, y: 0 });
-    const [knob, setKnob] = (0, import_react3.useState)({
-      x: CENTER,
-      y: CENTER
-    });
-    const onPanStart = () => {
-      accumRef.current = { x: 0, y: 0 };
-      setKnob({ x: CENTER, y: CENTER });
-    };
-    const onPanUpdate = (e) => {
-      let ax = accumRef.current.x + e.dx;
-      let ay = accumRef.current.y + e.dy;
-      const len = Math.hypot(ax, ay);
-      if (len > JOY_MAX_R) {
-        ax = ax / len * JOY_MAX_R;
-        ay = ay / len * JOY_MAX_R;
-      }
-      accumRef.current = { x: ax, y: ay };
-      const intensity = Math.min(Math.hypot(ax, ay) / JOY_MAX_R, 1);
-      inputRef.current = { dx: ax, dy: ay, intensity };
-      setKnob({ x: CENTER + ax, y: CENTER + ay });
-    };
-    const onPanEnd = () => {
-      accumRef.current = { x: 0, y: 0 };
-      inputRef.current = { dx: 0, dy: 0, intensity: 0 };
-      setKnob({ x: CENTER, y: CENTER });
-    };
-    return /* @__PURE__ */ import_react3.default.createElement(
-      import_fuickjs3.GestureDetector,
-      {
-        onPanStart,
-        onPanUpdate,
-        onPanEnd
-      },
-      /* @__PURE__ */ import_react3.default.createElement(import_fuickjs3.Stack, null, /* @__PURE__ */ import_react3.default.createElement(
-        import_fuickjs3.Container,
-        {
-          width: JOY_SIZE,
-          height: JOY_SIZE,
-          decoration: {
-            color: "rgba(255,255,255,0.10)",
-            borderRadius: JOY_SIZE / 2
-          }
-        }
-      ), /* @__PURE__ */ import_react3.default.createElement(import_fuickjs3.Positioned, { left: CENTER - 26, top: CENTER - 26, width: 52, height: 52 }, /* @__PURE__ */ import_react3.default.createElement(
-        import_fuickjs3.Container,
-        {
-          width: 52,
-          height: 52,
-          decoration: { color: "rgba(255,255,255,0.18)", borderRadius: 26 }
-        }
-      )), /* @__PURE__ */ import_react3.default.createElement(
-        import_fuickjs3.Positioned,
-        {
-          left: knob.x - KNOB / 2,
-          top: knob.y - KNOB / 2,
-          width: KNOB,
-          height: KNOB
-        },
-        /* @__PURE__ */ import_react3.default.createElement(
-          import_fuickjs3.Container,
-          {
-            width: KNOB,
-            height: KNOB,
-            decoration: { color: "#4fc3f7", borderRadius: KNOB / 2 }
-          }
-        )
-      ))
-    );
-  }
-
-  // src/components/CaptureButton.tsx
-  var import_react4 = __toESM(require_react_production());
-  var import_fuickjs4 = __toESM(require_dist());
-  function CaptureButton({
-    enabled,
-    onCapture
-  }) {
-    return /* @__PURE__ */ import_react4.default.createElement(
-      import_fuickjs4.GestureDetector,
-      {
-        onTap: () => {
-          if (enabled) onCapture();
-        }
-      },
-      /* @__PURE__ */ import_react4.default.createElement(
-        import_fuickjs4.Container,
-        {
-          width: 84,
-          height: 84,
-          alignment: "center",
-          decoration: {
-            color: enabled ? "rgba(255,193,7,0.85)" : "rgba(120,120,120,0.35)",
-            borderRadius: 42
-          }
-        },
-        /* @__PURE__ */ import_react4.default.createElement(
-          import_fuickjs4.Text,
-          {
-            text: enabled ? "\u6355\u83B7" : "\u6355\u83B7",
-            color: enabled ? "#000000" : "#eeeeee",
-            fontSize: 18,
-            fontWeight: "bold"
-          }
-        )
-      )
-    );
-  }
-
-  // src/components/Overlay.tsx
-  var import_react5 = __toESM(require_react_production());
-  var import_fuickjs5 = __toESM(require_dist());
-  function Overlay({
-    win,
-    stageName,
-    matter,
-    onRestart
-  }) {
-    return /* @__PURE__ */ import_react5.default.createElement(
-      import_fuickjs5.Container,
-      {
-        width: VW,
-        height: VH,
-        color: "rgba(0,0,0,0.72)",
-        alignment: "center"
-      },
-      /* @__PURE__ */ import_react5.default.createElement(import_fuickjs5.Column, { crossAxisAlignment: "center", mainAxisAlignment: "center" }, /* @__PURE__ */ import_react5.default.createElement(
-        import_fuickjs5.Text,
-        {
-          text: win ? "\u53E6\u4E00\u4E2A\u5B87\u5B99" : "\u6E38\u620F\u7ED3\u675F",
-          color: win ? "#7c4dff" : "#ef5350",
-          fontSize: 30,
-          fontWeight: "bold"
-        }
-      ), /* @__PURE__ */ import_react5.default.createElement(import_fuickjs5.SizedBox, { height: 12 }), /* @__PURE__ */ import_react5.default.createElement(import_fuickjs5.Text, { text: `\u7B49\u7EA7\uFF1A${stageName}`, color: "#ffffff", fontSize: 16 }), /* @__PURE__ */ import_react5.default.createElement(
-        import_fuickjs5.Text,
-        {
-          text: `\u7269\u8D28\uFF1A${Math.floor(matter)}`,
-          color: "#cfd8dc",
-          fontSize: 16
-        }
-      ), /* @__PURE__ */ import_react5.default.createElement(import_fuickjs5.SizedBox, { height: 24 }), /* @__PURE__ */ import_react5.default.createElement(import_fuickjs5.GestureDetector, { onTap: onRestart }, /* @__PURE__ */ import_react5.default.createElement(
-        import_fuickjs5.Container,
-        {
-          width: 160,
-          height: 48,
-          alignment: "center",
-          decoration: { color: "#4fc3f7", borderRadius: 24 }
-        },
-        /* @__PURE__ */ import_react5.default.createElement(
-          import_fuickjs5.Text,
-          {
-            text: "\u91CD\u65B0\u5F00\u59CB",
-            color: "#000000",
-            fontSize: 18,
-            fontWeight: "bold"
-          }
-        )
-      )))
-    );
-  }
-
-  // src/pages/game.tsx
-  function GamePage() {
-    const storeRef = (0, import_react6.useRef)(null);
-    if (!storeRef.current) storeRef.current = new GameStore();
-    const store = storeRef.current;
-    const inputRef = (0, import_react6.useRef)({ dx: 0, dy: 0, intensity: 0 });
-    const [, setTick] = (0, import_react6.useState)(0);
-    (0, import_react6.useEffect)(() => store.subscribe(() => setTick((t) => t + 1)), [store]);
-    (0, import_react6.useEffect)(() => {
-      const id = setInterval(() => {
-        step(store.getState(), inputRef.current, DT);
-        store.notify();
-      }, 1e3 / TICK_RATE);
-      return () => clearInterval(id);
-    }, [store]);
-    const state = store.getState();
-    const canCapture = STAGES[state.stageIndex].canCapture;
-    const hasCapturable = canCapture && state.entities.some(
-      (e) => Math.hypot(e.x - state.player.x, e.y - state.player.y) <= state.player.radius + CAPTURE_RANGE
-    );
-    const stageName = STAGES[state.stageIndex].name;
-    return /* @__PURE__ */ import_react6.default.createElement(import_fuickjs6.Scaffold, { backgroundColor: "#000000" }, /* @__PURE__ */ import_react6.default.createElement(import_fuickjs6.Container, { alignment: "center", color: "#000000" }, /* @__PURE__ */ import_react6.default.createElement(import_fuickjs6.SizedBox, { width: VW, height: VH }, /* @__PURE__ */ import_react6.default.createElement(import_fuickjs6.Stack, null, /* @__PURE__ */ import_react6.default.createElement(GameField, { state }), /* @__PURE__ */ import_react6.default.createElement(import_fuickjs6.Positioned, { left: 0, top: 0, width: VW }, /* @__PURE__ */ import_react6.default.createElement(Hud, { state })), /* @__PURE__ */ import_react6.default.createElement(import_fuickjs6.Positioned, { left: 10, top: 120 }, /* @__PURE__ */ import_react6.default.createElement(
-      import_fuickjs6.GestureDetector,
-      {
-        onTap: () => {
-          forceLevelUp(store.getState());
-          store.notify();
-        }
-      },
-      /* @__PURE__ */ import_react6.default.createElement(
-        import_fuickjs6.Container,
-        {
-          width: 56,
-          height: 56,
-          alignment: "center",
-          decoration: {
-            color: "rgba(76,175,80,0.85)",
-            borderRadius: 28,
-            border: { color: "#ffffff", width: 2 }
-          }
-        },
-        /* @__PURE__ */ import_react6.default.createElement(
-          import_fuickjs6.Text,
-          {
-            text: "\u5347\u7EA7",
-            color: "#ffffff",
-            fontSize: 16,
-            fontWeight: "bold"
-          }
-        )
-      )
-    )), /* @__PURE__ */ import_react6.default.createElement(import_fuickjs6.Positioned, { left: 18, bottom: 28 }, /* @__PURE__ */ import_react6.default.createElement(Joystick, { inputRef })), /* @__PURE__ */ import_react6.default.createElement(import_fuickjs6.Positioned, { right: 22, bottom: 40 }, /* @__PURE__ */ import_react6.default.createElement(
-      CaptureButton,
-      {
-        enabled: hasCapturable,
-        onCapture: () => {
-          tryCapture(store.getState());
-          store.notify();
-        }
-      }
-    )), state.hitFlash > 0 && /* @__PURE__ */ import_react6.default.createElement(import_fuickjs6.Positioned, { left: 0, top: 0, right: 0, bottom: 0 }, /* @__PURE__ */ import_react6.default.createElement(import_fuickjs6.Container, { color: "rgba(255,0,0,0.22)" })), state.status !== "playing" && /* @__PURE__ */ import_react6.default.createElement(import_fuickjs6.Positioned, { left: 0, top: 0, right: 0, bottom: 0 }, /* @__PURE__ */ import_react6.default.createElement(
-      Overlay,
-      {
-        win: state.status === "win",
-        stageName,
-        matter: state.matter,
-        onRestart: () => store.reset()
-      }
-    ))))));
-  }
-
-  // src/game-entry.tsx
   function initApp() {
     try {
-      import_fuickjs7.Runtime.configure({ prewarm: false, prewarmMs: 50 });
-      import_fuickjs7.Runtime.bindGlobals();
-      import_fuickjs7.Router.register("/", () => import_react7.default.createElement(GamePage));
-      console.log("Game Bundle Initialized");
+      import_fuickjs.Runtime.configure({ prewarm: false, prewarmMs: 50 });
+      import_fuickjs.Runtime.bindGlobals();
+      import_fuickjs.Router.register("/", () => import_react.default.createElement(GamePage));
+      console.log("MC App Initialized");
     } catch (e) {
       console.error("initApp error:", e);
     }

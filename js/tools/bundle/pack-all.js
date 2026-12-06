@@ -25,6 +25,7 @@ const BUNDLES = [
   { name: "wallet_bundle", label: "Fuick Wallet", initialRoute: "/" },
   { name: "xiangqi", label: "象棋", initialRoute: "/" },
   { name: "game", label: "宇宙进化", initialRoute: "/" },
+  { name: "mc", label: "方块平原", initialRoute: "/" },
 ];
 
 function sha256File(file) {
@@ -95,6 +96,12 @@ function main() {
     // bundle 主包 & game 宇宙进化包携带图片资源（images/ → zip 内 assets/images/）
     if ((b.name === "bundle" || b.name === "game") && fs.existsSync(ASSETS_ROOT)) {
       packArgs.push("--assets", ASSETS_ROOT);
+    }
+    // mc 方块平原只携带自己的静态站点（zip 内 assets/ → WebView 的 file:// 根）
+    if (b.name === "mc") {
+      const mcAssets = path.join(ASSETS_ROOT, "mc");
+      if (fs.existsSync(mcAssets)) packArgs.push("--assets", mcAssets);
+      else console.warn(`WARN mc: 缺少静态资源 ${mcAssets}`);
     }
 
     execFileSync(process.execPath, packArgs, { stdio: "inherit" });
