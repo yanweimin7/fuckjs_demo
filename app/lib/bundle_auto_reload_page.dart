@@ -16,8 +16,8 @@ import 'fuick_app_page.dart';
 /// 和生命周期日志；点按钮后所有订阅方（包括这个已打开的 bundle 页）都会同步收到
 /// lifecycle 广播，可直接观察上方 bundle 的 loading 闪烁与自动重载。
 ///
-/// 用「手动重启」是为了确定性；心跳/内存 watchdog 触发的自动重启走的是同一个
-/// `restart()`，广播序列一模一样，效果相同。
+/// 用「手动重启」是为了确定性；内存 watchdog 触发或业务侧主动发起的自动重启走的
+/// 是同一个 `restart()`，广播序列一模一样，效果相同。
 class BundleAutoReloadPage extends StatefulWidget {
   final String appName;
   final String path;

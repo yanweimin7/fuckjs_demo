@@ -1124,7 +1124,9 @@ export default function PerformanceDemo() {
                 />
 
                 <Container padding={{ left: 12, right: 12, bottom: 12 }}>
+                  {/* 位于 SingleChildScrollView 内且外层无固定高度，需按内容收缩高度 */}
                   <GridView
+                    shrinkWrap
                     crossAxisCount={2}
                     mainAxisSpacing={8}
                     crossAxisSpacing={8}

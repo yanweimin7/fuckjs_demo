@@ -17,7 +17,10 @@ import 'community/haptics_service.dart';
 import 'community/launcher_service.dart';
 import 'community/media_service.dart';
 import 'community/permissions_service.dart';
-import 'community/scene3d_parser.dart';
+// TODO(scene3d): fuickjs_community/scene3d/flutter/scene3d_parser.dart 缺失
+// （lib/community/scene3d_parser.dart 是指向它的深链 softlink，目标不存在）。
+// 补齐该目录前先临时注释，否则 kernel_snapshot 报 Scene3DParser not found。
+// import 'community/scene3d_parser.dart';
 import 'community/share_service.dart';
 import 'community/video_player_parser.dart';
 import 'community/visibility_detector_parser.dart';
@@ -103,7 +106,8 @@ void main() async {
   fuick.widgetFactory.register(VideoPlayerParser());
   fuick.widgetFactory.register(VisibilityDetectorParser());
   fuick.widgetFactory.register(WebViewParser());
-  fuick.widgetFactory.register(Scene3DParser());
+  // TODO(scene3d): 同上方 import —— 源文件缺失，先临时注释。
+  // fuick.widgetFactory.register(Scene3DParser());
 
   // ── 以下是宿主自己的调试兜底 ──
   // 这两个全局钩子属于宿主 App，**框架不碰**（FuickJS.init 不会覆盖它们）。
@@ -241,6 +245,11 @@ class _MyHomePageState extends State<MyHomePage> {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
           fuick.widgetFactory.warmup(context);
+          // [临时] DSL 基准自动进入：启动后直接打开示例 bundle 的基准页，测完删除。
+          context.push('/fuick_app', extra: {
+            'appName': 'bundle',
+            'path': '/demo/dsl_bench',
+          });
         }
       });
     }

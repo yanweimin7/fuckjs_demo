@@ -77,6 +77,8 @@ const demoCategories = [
       { name: "Header", path: "/demo/sliverpersistentheader" },
       { name: "ReactList", path: "/demo/react_managed_list" },
       { name: "StaticList", path: "/demo/static_list" },
+      { name: "ComplexDSL", path: "/demo/complex_dsl" },
+      { name: "DSLBench", path: "/demo/dsl_bench" },
       { name: "NestedScroll", path: "/demo/nested_scroll_view" },
       { name: "PerfTest", path: "/demo/performance" },
     ],

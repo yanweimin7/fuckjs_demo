@@ -334,7 +334,8 @@ export const DemoOpsPage = () => {
 
             <Divider height={16} />
 
-            <ListView>
+            {/* 位于 SingleChildScrollView 内，需按内容收缩高度，否则 viewport 无界高度会布局失败 */}
+            <ListView shrinkWrap>
               {items.map((item) => (
                 <Container
                   key={item.id}

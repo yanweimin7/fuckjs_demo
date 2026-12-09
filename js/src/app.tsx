@@ -15,6 +15,8 @@ import NewsPage from "./pages/news";
 import NewsDetailPage from "./pages/news_detail";
 import MarketPage from "./pages/market";
 import DemoListPage from "./pages/demo_list";
+import ComplexDslDemoPage from "./pages/complex_dsl_demo";
+import DslBenchDemoPage from "./pages/dsl_bench_demo";
 import ColumnDemo from "./demos/ColumnDemo";
 import RowDemo from "./demos/RowDemo";
 import ButtonDemo from "./demos/ButtonDemo";
@@ -211,6 +213,8 @@ const routes: { path: string; component: React.ComponentType<any> }[] = [
   { path: "/demo/nested_scroll_view", component: NestedScrollViewDemo },
   { path: "/demo/react_managed_list", component: ReactManagedListDemo },
   { path: "/demo/static_list", component: StaticListDemo },
+  { path: "/demo/complex_dsl", component: ComplexDslDemoPage },
+  { path: "/demo/dsl_bench", component: DslBenchDemoPage },
 
   // 媒体与图片
   { path: "/demo/image", component: ImageDemo },

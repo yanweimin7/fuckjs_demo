@@ -10,10 +10,9 @@ import 'package:fuickjs_flutter/core/engine/worker_recovery.dart';
 ///
 /// 在 demo 里复现并观察那几类故障场景与 L0~L3 四层防线，外加 P0 的观察：
 ///
-/// 1. **JS 死循环卡死 worker isolate** —— [EngineInit.jsExecutionTimeout]
-///    现在**默认 10s 开启**（L0 native interrupt），该次 eval 会在大约 10s 后
-///    被中断抛错、isolate 存活；显式设成 null 关掉该防线后，isolate 冻结，
-///    由 L1 心跳探活 + L3 自动重启兜底。
+/// 1. **JS 死循环卡死 worker isolate** —— QuickJS 字节码解释器本身没有可中断
+///    机制，死循环会让 worker isolate 永久冻结。引擎不再主动探活（心跳已移除），
+///    只能由业务层自行探测异常后走 [EngineInit.restartWorker] 恢复。
 /// 2. **JS 侧内存泄漏缓慢增长** —— 反复 eval 追加可达对象，L1 MemoryWatchdog
 ///    采样 `computeMemoryUsage` 判断持续增长，越过 critical 阈值触发自动重启
 ///    （走 worker_recovery 的自动路径，消费熔断预算）。
@@ -34,14 +33,7 @@ class EngineResiliencePage extends StatefulWidget {
 
 class _EngineResiliencePageState extends State<EngineResiliencePage> {
   // ── 配置（镜像 EngineInit 静态项，点击「应用并重启」后于下次 spawn 生效）──
-  bool _execTimeoutEnabled = false;
   bool _memoryLimitEnabled = false;
-  bool _fastHeartbeat = false;
-
-  /// 与框架 `IsolateWorker.jsExecutionTimeout` 的默认值保持一致（10s）。
-  /// 开关打开即用这个值，关闭则显式传 null（关掉 L0 防线，死循环重新变成
-  /// 「冻结 isolate → 等心跳重启」）。
-  static const Duration _execTimeoutBudget = Duration(seconds: 10);
 
   // ── 本地 MemoryWatchdog（直接把采样接到本页 scratch context）──────────────
   // 选用比生产小得多的阈值，让泄漏在几秒内就能触发一次自动重启，方便演示。
@@ -97,8 +89,6 @@ class _EngineResiliencePageState extends State<EngineResiliencePage> {
   @override
   void initState() {
     super.initState();
-    // 开关初值跟随框架当前默认（jsExecutionTimeout 现已默认 10s 开启）。
-    _execTimeoutEnabled = EngineInit.jsExecutionTimeout != null;
     EngineInit.addOnWorkerRestartingListener(_onRestartingListener);
     EngineInit.addOnWorkerRestartedListener(_onRestartedListener);
     EngineInit.addOnWorkerPermanentlyFailedListener(_onPermanentListener);
@@ -205,21 +195,10 @@ class _EngineResiliencePageState extends State<EngineResiliencePage> {
   // ── 配置应用 ────────────────────────────────────────────────────────────
 
   void _applyConfig() {
-    EngineInit.jsExecutionTimeout =
-        _execTimeoutEnabled ? _execTimeoutBudget : null;
     EngineInit.jsMemoryLimitBytes =
         _memoryLimitEnabled ? 64 * 1024 * 1024 : null;
     // 0/负数会关掉自动周期 GC，这里显式保留 QuickJS 默认（256 KiB）。
     EngineInit.jsGcThresholdBytes = null;
-    if (_fastHeartbeat) {
-      EngineInit.heartbeatInterval = const Duration(seconds: 2);
-      EngineInit.heartbeatTimeout = const Duration(seconds: 1);
-      EngineInit.heartbeatFailureThreshold = 2;
-    } else {
-      EngineInit.heartbeatInterval = const Duration(seconds: 10);
-      EngineInit.heartbeatTimeout = const Duration(seconds: 5);
-      EngineInit.heartbeatFailureThreshold = 3;
-    }
   }
 
   Future<void> _applyConfigAndRestart() async {
@@ -244,8 +223,8 @@ class _EngineResiliencePageState extends State<EngineResiliencePage> {
       return;
     }
     final sw = Stopwatch()..start();
-    _log('触发 JS 死循环 while(true){}（L0 生效时约 5s 后打断；'
-        '否则阻塞直到心跳/手动重启兜底）', _Level.warn);
+    _log('触发 JS 死循环 while(true){}（无单次调用级中断保护，'
+        '会永久阻塞 worker，只能手动重启恢复）', _Level.warn);
     ctx.eval('while (true) {}').then((_) {
       _log('死循环 eval 意外返回（${sw.elapsedMilliseconds}ms）', _Level.error);
     }).catchError((Object e) {
@@ -254,16 +233,12 @@ class _EngineResiliencePageState extends State<EngineResiliencePage> {
         // 失败（重启风暴里几乎必经这条路径），循环没跑几毫秒就被重启中止了。
         _log('eval 被 worker 重启中止（${sw.elapsedMilliseconds}ms）：$e',
             _Level.muted);
-      } else if (EngineInit.jsExecutionTimeout != null) {
-        // L0 生效：native interrupt handler 打断这次同步执行、让本次调用抛错，
-        // isolate 未被卡死也无需重启（status 卡内存继续每秒刷新）。
-        _log('eval 被 native interrupt 打断（${sw.elapsedMilliseconds}ms）：$e',
-            _Level.success);
       } else {
-        // 未开 L0 无法中断死循环：这里的错误只是这条 RPC 超时被放弃，
-        // worker 依然冻着，真正的恢复靠心跳 → L3 自动重启（约 30~40s 后）。
+        // QuickJS 字节码解释器没有可中断机制：这里的错误只是这条 RPC 超时
+        // 被放弃，worker 依然冻着。引擎不再主动探活，恢复只能靠业务层/本页
+        // 手动点「重启 worker」。
         _log('eval RPC 超时（${sw.elapsedMilliseconds}ms）——worker 已冻结且'
-            '这条调用被放弃，等待心跳/L3 自动重启：$e', _Level.warn);
+            '这条调用被放弃，需手动重启恢复：$e', _Level.warn);
       }
       return null;
     });
@@ -318,7 +293,7 @@ class _EngineResiliencePageState extends State<EngineResiliencePage> {
         _log('— 第 $i 次：卡死 worker 并走自动重启入口 —', _Level.info);
         await _ensureScratch();
         _freezeWorkerFireAndForget();
-        // 心跳 / MemoryWatchdog 最终都汇到这个自动重启入口，消费同一份 RestartBudget。
+        // MemoryWatchdog 最终汇到这个自动重启入口，消费同一份 RestartBudget。
         // 注意：requestAutomaticWorkerRestart 内部 await restart() 会同步等到
         // onWorkerRestarted/onWorkerPermanentlyFailed 广播完（_onLifecycle 里会
         // 顺手把 _lifecycleWaiter 置回 null），所以这里必须用局部引用等这个
@@ -454,18 +429,6 @@ class _EngineResiliencePageState extends State<EngineResiliencePage> {
           _kv('JS 堆 malloc', _fmt(_mallocBytes)),
           _kv('JS 堆 used', _fmt(_usedBytes)),
           _kv(
-            'jsExecutionTimeout',
-            EngineInit.jsExecutionTimeout == null
-                ? '未设置（死循环依赖心跳/手动重启兜底）'
-                : '${EngineInit.jsExecutionTimeout!.inSeconds}s',
-          ),
-          _kv(
-            '心跳',
-            'interval=${EngineInit.heartbeatInterval?.inSeconds ?? "-"}s / '
-            'timeout=${EngineInit.heartbeatTimeout.inSeconds}s / '
-            '阈值=${EngineInit.heartbeatFailureThreshold}',
-          ),
-          _kv(
             '熔断器',
             '${EngineInit.maxRestartsPerWindow} 次 / '
             '${EngineInit.restartWindow.inMinutes} 分钟（需 App 冷启动生效）',
@@ -484,27 +447,10 @@ class _EngineResiliencePageState extends State<EngineResiliencePage> {
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             dense: true,
-            title: const Text('L0 · jsExecutionTimeout（10s 执行预算，框架默认开启）'),
-            subtitle: const Text('死循环将被 native interrupt 打断，而不是卡死 isolate；'
-                '关闭则显式传 null，死循环重新变成冻结 isolate'),
-            value: _execTimeoutEnabled,
-            onChanged: (v) => setState(() => _execTimeoutEnabled = v),
-          ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            dense: true,
             title: const Text('L0 · jsMemoryLimitBytes（64MB 内存上限）'),
             subtitle: const Text('超过上限分配失败体现为 JS OOM'),
             value: _memoryLimitEnabled,
             onChanged: (v) => setState(() => _memoryLimitEnabled = v),
-          ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            dense: true,
-            title: const Text('L1 · 快速心跳（2s 间隔，更快探活）'),
-            subtitle: const Text('默认 10s；快速模式数秒内即可判定卡死'),
-            value: _fastHeartbeat,
-            onChanged: (v) => setState(() => _fastHeartbeat = v),
           ),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
@@ -544,7 +490,7 @@ class _EngineResiliencePageState extends State<EngineResiliencePage> {
           _scenarioButton(
             icon: Icons.hourglass_empty,
             label: 'JS 死循环卡死 worker',
-            hint: '默认开启（10s）→ L0 打断；关掉后 → 冻结，等待心跳自动重启',
+            hint: '无单次调用级中断保护 → worker 永久冻结，只能手动重启恢复',
             onTap: _freezeWorkerFireAndForget,
           ),
           _scenarioButton(

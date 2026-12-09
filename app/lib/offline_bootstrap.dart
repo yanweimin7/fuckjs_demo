@@ -16,7 +16,7 @@ class DemoOfflineBootstrap {
   /// Ed25519 公钥本来就是公开的 —— 关键是不能让私钥泄露。
   /// 真正的安全靠：私钥在 CI/开发者侧 + APK 完整性保护（iOS/Android）。
   static const String signingPubB64 =
-      'ulBqCbzVkEX2iMsxgiFB0AJxR/WLEh0e6E2FZZEnEdI=';
+      '0f3QCym8M+saO9xW1APv7lL7JT0kaRj89dTK7enbJ8Y=';
 
   /// 构造配置交给 `FuickJS.init(offline: ...)` —— 由框架在后台启动，
   /// 宿主不必（也不该）在这里 await。

@@ -73,7 +73,8 @@ export default function ErrorDemoPage() {
               <Column crossAxisAlignment="start">
                 <Text text="触发不同类型错误" fontSize={18} fontWeight="bold" />
                 <SizedBox height={10} />
-                <ListView mainAxisAlignment="spaceBetween">
+                {/* 位于 SingleChildScrollView 内，需按内容收缩高度，否则 viewport 无界高度会布局失败 */}
+                <ListView shrinkWrap mainAxisAlignment="spaceBetween">
                   <Button
                     text="渲染错误"
                     onTap={() => setTriggerRenderError(true)}
